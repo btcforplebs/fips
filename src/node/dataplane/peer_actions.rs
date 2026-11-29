@@ -204,6 +204,12 @@ impl Node {
                             // (`handle_msg1` L665): the send error text is surfaced
                             // at the executor point where the failure is now handled.
                             warn!(link_id = %link, error = %e, "Failed to send msg2");
+                            self.log_adopted_handshake(
+                                ambient.transport_id,
+                                Some(&ambient.remote_addr),
+                                "msg2 send failed",
+                                &format!("{e}"),
+                            );
                             self.links.remove(&link);
                             self.addr_to_link
                                 .remove(&(ambient.transport_id, ambient.remote_addr.clone()));
@@ -241,11 +247,35 @@ impl Node {
                 PeerAction::PromoteToActive { link: promote_link } => {
                     // Ambient supplies the verified identity + promotion ts
                     // that `promote_connection` needs (resolved from the wire ctx).
-                    match self.promote_connection(
+                    let promoted = self.promote_connection(
                         promote_link,
                         ambient.verified_identity,
                         ambient.now_ms,
-                    ) {
+                    );
+                    if self.is_adopted_transport(ambient.transport_id) {
+                        let side = if ambient.is_outbound {
+                            "initiator, on msg2"
+                        } else {
+                            "responder, on msg1"
+                        };
+                        let (event, why) = match &promoted {
+                            Ok(PromotionResult::Promoted(_)) => ("promoted", side.to_string()),
+                            Ok(PromotionResult::CrossConnectionWon { .. }) => {
+                                ("promoted", format!("{side}, cross-connection won"))
+                            }
+                            Ok(PromotionResult::CrossConnectionLost { .. }) => {
+                                ("not promoted", format!("{side}, cross-connection lost"))
+                            }
+                            Err(e) => ("promotion failed", format!("{side}: {e}")),
+                        };
+                        self.log_adopted_handshake(
+                            ambient.transport_id,
+                            Some(&ambient.remote_addr),
+                            event,
+                            &why,
+                        );
+                    }
+                    match promoted {
                         Ok(result) => {
                             // The decrypt-worker registration relocated
                             // OUT of `promote_connection` into THIS single executor

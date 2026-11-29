@@ -104,6 +104,12 @@ impl Node {
                             );
                         }
                     }
+                    let why = if is_failed {
+                        "handshake failed"
+                    } else {
+                        "idle timeout"
+                    };
+                    self.log_adopted_leg_end(link, "handshake ended", why);
                     self.cleanup_stale_connection(link, now_ms).await;
                 }
                 #[allow(unreachable_patterns)]
@@ -253,6 +259,11 @@ impl Node {
                     self.note_handshake_timeout(peer, now_ms);
                 }
                 debug!(link_id = %link, "Handshake connection timed out");
+                self.log_adopted_leg_end(
+                    link,
+                    "handshake ended",
+                    "timeout: no msg2 / no promotion before handshake_timeout",
+                );
                 self.cleanup_stale_connection(link, now_ms).await;
             }
         }

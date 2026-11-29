@@ -1151,6 +1151,11 @@ impl Node {
                                 .map(|(_, machine)| machine.link_id())
                                 .collect();
                             for link_id in stale {
+                                self.log_adopted_leg_end(
+                                    link_id,
+                                    "handshake ended",
+                                    "torn down: a newer traversal to this peer won the dual cross-init",
+                                );
                                 self.cleanup_stale_connection(link_id, now_ms).await;
                             }
                         }

@@ -160,7 +160,13 @@ impl Node {
             // there is no listener the channel exists and nothing ever sends,
             // and the guard keeps it open so the arm never sees a closed
             // receiver.
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "macos", target_os = "ios"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
             let guard = {
                 let mut guard = Some(tx.clone());
                 if self.config().node.native_api.enabled {
@@ -180,7 +186,13 @@ impl Node {
                 }
                 guard
             };
-            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "macos",
+                target_os = "ios"
+            )))]
             let guard = Some(tx.clone());
             (rx, guard)
         };
@@ -639,9 +651,21 @@ impl Node {
                 self.handle_encrypted_frame(packet).await;
             }
             PHASE_MSG1 => {
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 received",
+                    "-",
+                );
                 self.handle_msg1(packet).await;
             }
             PHASE_MSG2 => {
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg2 received",
+                    "-",
+                );
                 self.handle_msg2(packet).await;
             }
             _ => {
