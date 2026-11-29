@@ -3055,6 +3055,12 @@ impl Node {
             transport_id = %transport_id,
             "bootstrap transport has no remaining references; dropping"
         );
+        self.log_adopted_handshake(
+            transport_id,
+            None,
+            "socket dropped",
+            "no link, leg or peer left on it",
+        );
 
         self.supervisor
             .nostr_rendezvous

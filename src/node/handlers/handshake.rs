@@ -611,6 +611,12 @@ impl Node {
                     refused_by = %reason,
                     "Msg1 rate limited"
                 );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    &format!("rate limited: {reason}"),
+                );
                 return;
             }
         };
@@ -639,6 +645,12 @@ impl Node {
         // on the hot path. The call is left in place so the two predicates
         // cannot drift apart.
         if !established && !self.should_admit_msg1(packet.transport_id, &packet.remote_addr) {
+            self.log_adopted_handshake(
+                packet.transport_id,
+                Some(&packet.remote_addr),
+                "msg1 rejected",
+                "not accepting connections",
+            );
             self.stats_mut()
                 .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
             return;
@@ -655,6 +667,12 @@ impl Node {
             Some(h) => h,
             None => {
                 debug!("Invalid msg1 header");
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    "invalid msg1 header",
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -682,10 +700,18 @@ impl Node {
                     if let Some(msg2) = msg2_bytes {
                         if let Some(transport) = self.transports.get(&packet.transport_id) {
                             match transport.send_existing(&packet.remote_addr, &msg2).await {
-                                Ok(_) => debug!(
-                                    remote_addr = %packet.remote_addr,
-                                    "Resent msg2 for duplicate msg1"
-                                ),
+                                Ok(_) => {
+                                    debug!(
+                                        remote_addr = %packet.remote_addr,
+                                        "Resent msg2 for duplicate msg1"
+                                    );
+                                    self.log_adopted_handshake(
+                                        packet.transport_id,
+                                        Some(&packet.remote_addr),
+                                        "msg1 duplicate",
+                                        "msg2 resent",
+                                    );
+                                }
                                 Err(e) => debug!(
                                     remote_addr = %packet.remote_addr,
                                     error = %e,
@@ -697,6 +723,12 @@ impl Node {
                         debug!(
                             remote_addr = %packet.remote_addr,
                             "Duplicate msg1 but no stored msg2 to resend"
+                        );
+                        self.log_adopted_handshake(
+                            packet.transport_id,
+                            Some(&packet.remote_addr),
+                            "msg1 rejected",
+                            "duplicate msg1, no stored msg2",
                         );
                         self.stats_mut().record_reject(RejectReason::Handshake(
                             HandshakeReject::UnknownConnection,
@@ -753,6 +785,12 @@ impl Node {
                     error = %e,
                     "Failed to process msg1"
                 );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    &format!("noise msg1 failed: {e}"),
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -765,6 +803,12 @@ impl Node {
             Some(id) => *id,
             None => {
                 warn!("Identity not learned from msg1");
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    "identity not learned",
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -790,6 +834,12 @@ impl Node {
                     transport_id = %packet.transport_id,
                     "Msg1 admitted by the established-address waiver carries a different identity, dropping"
                 );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    "waiver: different identity",
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -799,6 +849,12 @@ impl Node {
                     actual = %self.peer_display_name(&peer_node_addr),
                     transport_id = %packet.transport_id,
                     "Msg1 admitted by the established-address waiver, but no identity owns that address, dropping"
+                );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    "waiver: unattributed address",
                 );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
@@ -862,6 +918,12 @@ impl Node {
                     max = self.max_peers(),
                     "Silent-dropping Msg1 at max_peers cap (early gate; no Msg2 sent)"
                 );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    "at max_peers",
+                );
                 debug_assert!(matches!(
                     machine.state(),
                     PeerState::Failed {
@@ -904,6 +966,19 @@ impl Node {
                     ),
                     InboundReject::AtMaxPeers => unreachable!(),
                 }
+                let why = match reason {
+                    InboundReject::PendingSession => "rekey: pending session",
+                    InboundReject::DualRekeyWon => "rekey: dual init, we win",
+                    InboundReject::AnsweredBefore => "rekey: answered before",
+                    InboundReject::OffLink => "same epoch, off the established link",
+                    InboundReject::AtMaxPeers => "at max_peers",
+                };
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg1 rejected",
+                    why,
+                );
                 // `conn`/`link_id` were never inserted into the registry, so the
                 // local drop suffices — no cleanup needed.
                 self.stats_mut()
@@ -1141,6 +1216,12 @@ impl Node {
                             },
                             "Msg1 replacing an unheard peering was already used or over the per-peer bound, dropping"
                         );
+                        self.log_adopted_handshake(
+                            packet.transport_id,
+                            Some(&packet.remote_addr),
+                            "msg1 rejected",
+                            "replayed ephemeral or replay memory full",
+                        );
                         self.stats_mut()
                             .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                         return;
@@ -1193,6 +1274,19 @@ impl Node {
                             "Epoch mismatch inside the peering's restart interval, dropping msg1"
                         );
                     }
+                    self.log_adopted_handshake(
+                        packet.transport_id,
+                        Some(&packet.remote_addr),
+                        "msg1 rejected",
+                        &format!(
+                            "{} inside interval: {reason} (idle_ms={peering_idle_ms})",
+                            if replacing {
+                                "same-epoch replace"
+                            } else {
+                                "restart"
+                            }
+                        ),
+                    );
                     // Silent drop: the stored msg2 is bound to the original
                     // msg1's ephemeral, and answering an address the sender
                     // chose is free amplification.
@@ -1288,6 +1382,12 @@ impl Node {
                     )
                     .is_err()
                 {
+                    self.log_adopted_handshake(
+                        packet.transport_id,
+                        Some(&packet.remote_addr),
+                        "msg1 rejected",
+                        "peer ACL refused",
+                    );
                     let _ = machine.step(
                         PeerEvent::Rejected,
                         packet.timestamp_ms,
@@ -1313,6 +1413,12 @@ impl Node {
                         // pre-refactor arm, which also removed the stale peer before
                         // hitting the shared allocate-failure return.
                         warn!("Failed to allocate session index for inbound");
+                        self.log_adopted_handshake(
+                            packet.transport_id,
+                            Some(&packet.remote_addr),
+                            "msg1 rejected",
+                            "no session index",
+                        );
                         self.stats_mut()
                             .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                         return;
@@ -1437,6 +1543,12 @@ impl Node {
                     )
                     .is_err()
                 {
+                    self.log_adopted_handshake(
+                        packet.transport_id,
+                        Some(&packet.remote_addr),
+                        "msg1 rejected",
+                        "peer ACL refused",
+                    );
                     let _ = machine.step(
                         PeerEvent::Rejected,
                         packet.timestamp_ms,
@@ -1461,6 +1573,12 @@ impl Node {
                         // allocator error is consumed inside `on_authorized`, so the
                         // restored warn! carries the pre-refactor message text only.
                         warn!("Failed to allocate session index for inbound");
+                        self.log_adopted_handshake(
+                            packet.transport_id,
+                            Some(&packet.remote_addr),
+                            "msg1 rejected",
+                            "no session index",
+                        );
                         self.stats_mut()
                             .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                         return;
@@ -1585,6 +1703,12 @@ impl Node {
             Some(h) => h,
             None => {
                 debug!("Invalid msg2 header");
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg2 rejected",
+                    "invalid msg2 header",
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -1600,6 +1724,28 @@ impl Node {
                     receiver_idx = %header.receiver_idx,
                     "No pending outbound handshake for index"
                 );
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg2 rejected",
+                    "no pending outbound handshake for index",
+                );
+                // A msg2 for a handshake started on an adopted socket that came
+                // back on another transport misses the lookup above.
+                if let Some(&(pending_tid, _)) = self.pending_outbound.keys().find(|(tid, idx)| {
+                    *idx == header.receiver_idx.as_u32() && *tid != packet.transport_id
+                }) && self.is_adopted_transport(pending_tid)
+                {
+                    self.log_adopted_handshake(
+                        pending_tid,
+                        Some(&packet.remote_addr),
+                        "msg2 rejected",
+                        &format!(
+                            "msg2 arrived on transport {} instead of the adopted one",
+                            packet.transport_id
+                        ),
+                    );
+                }
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::UnknownConnection));
                 return;
@@ -1730,6 +1876,12 @@ impl Node {
                 return;
             }
 
+            self.log_adopted_handshake(
+                packet.transport_id,
+                Some(&packet.remote_addr),
+                "msg2 rejected",
+                "stale pending entry, no handshake leg",
+            );
             // Not a rekey — stale pending_outbound entry pointing at a
             // removed connection and no rekey-in-progress peer claims the
             // receiver_idx. State-machine inconsistency, not a fresh
@@ -1764,6 +1916,13 @@ impl Node {
                         error = %e,
                         "msg2 did not authenticate, keeping the handshake attempt"
                     );
+                    let why = format!("msg2 did not authenticate (attempt kept): {e}");
+                    self.log_adopted_handshake(
+                        packet.transport_id,
+                        Some(&packet.remote_addr),
+                        "msg2 rejected",
+                        &why,
+                    );
                     self.stats_mut()
                         .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                     return;
@@ -1773,6 +1932,7 @@ impl Node {
                     error = %e,
                     "Handshake completion failed"
                 );
+                let why = format!("handshake completion failed: {e}");
                 // The handle is gone, so the leg cannot continue: record the
                 // failure on the control machine as `send_failed`, the failure
                 // state's home. The machine PHASE stays where it is
@@ -1781,6 +1941,12 @@ impl Node {
                 // the next tick, before any projection or resend.
                 machine.mark_failed();
                 machine.mark_send_failed();
+                self.log_adopted_handshake(
+                    packet.transport_id,
+                    Some(&packet.remote_addr),
+                    "msg2 rejected",
+                    &why,
+                );
                 self.stats_mut()
                     .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                 return;
@@ -1796,6 +1962,12 @@ impl Node {
                 Some(id) => *id,
                 None => {
                     warn!(link_id = %link_id, "No identity after handshake");
+                    self.log_adopted_handshake(
+                        packet.transport_id,
+                        Some(&packet.remote_addr),
+                        "msg2 rejected",
+                        "no identity after handshake",
+                    );
                     self.stats_mut()
                         .record_reject(RejectReason::Handshake(HandshakeReject::BadState));
                     return;
@@ -1814,6 +1986,12 @@ impl Node {
             )
             .is_err()
         {
+            self.log_adopted_handshake(
+                packet.transport_id,
+                Some(&packet.remote_addr),
+                "msg2 rejected",
+                "peer ACL refused",
+            );
             self.pending_outbound.remove(&key);
             if let Some(link) = self.links.get(&link_id) {
                 let tid = link.transport_id();
@@ -2023,6 +2201,17 @@ impl Node {
 
                 cross_conn_outcome = Some(CrossConnOutcome::Keep);
             }
+            let why = if swap {
+                "cross-connection: our outbound wins, swapped session"
+            } else {
+                "cross-connection: their outbound wins, kept inbound session"
+            };
+            self.log_adopted_handshake(
+                packet.transport_id,
+                Some(&packet.remote_addr),
+                "promoted",
+                why,
+            );
 
             // Feed the promoted peer's control machine the cross-connection
             // resolution so its shadow session indices track the inline session
