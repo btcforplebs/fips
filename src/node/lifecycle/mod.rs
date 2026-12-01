@@ -1,5 +1,6 @@
 //! Node lifecycle management: start, stop, and peer connection initiation.
 
+mod calls;
 pub(crate) mod supervisor;
 
 use super::{Node, NodeError, NodeState};
@@ -1081,6 +1082,7 @@ impl Node {
         // cheap atomic store. One-tick lag is acceptable: the inbound
         // msg1 gate in handshake.rs remains the authoritative cap.
         bootstrap.set_outbound_admission(self.outbound_admission_check());
+        self.sweep_expired_call_grants(&bootstrap).await;
         self.push_advert_protection();
         bootstrap.maintain_advert_cache();
         let peers = &self.peers;

@@ -13,6 +13,7 @@ mod bloom_echo;
 mod bloom_hardening;
 mod bloom_poison;
 mod bootstrap;
+mod calls;
 #[cfg(ble_available)]
 mod claim_dials;
 #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 mod advert;
+mod call_grants;
 mod driver;
 mod failure_state;
 mod handoff;
@@ -16,6 +17,9 @@ mod tests;
 
 pub(crate) use signal::FRESHNESS_SKEW_TOLERANCE_MS;
 
+pub use call_grants::{
+    CallGrantError, CallGrantOutcome, MAX_CALL_GRANT_TTL, MAX_CALL_GRANTS, MAX_CALL_ID_LEN,
+};
 pub use driver::{AdvertTransportSnapshot, BootstrapPeer, MismatchEvidence, RendezvousDriver};
 pub use handoff::{BootstrapHandoffResult, EstablishedTraversal, is_punch_packet};
 pub use runtime::NostrRendezvous;
