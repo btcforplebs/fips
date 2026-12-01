@@ -19,6 +19,10 @@ pub async fn dispatch(node: &mut Node, command: &str, params: Option<&Value>) ->
         "probe_cancel" => probe_cancel(node, params).await,
         "cache_identity" => cache_identity(node, params),
         "tree_parent" => tree_parent(node),
+        "call_allow" => call_allow(node, params).await,
+        "call_revoke" => call_revoke(node, params).await,
+        // `{"calls": [...]}`: the live call grants. Read-only.
+        "call_grants" => Response::ok(node.api_call_grants()),
         // `{"peers": [...]}`: the rows `show_peers` gives on the control
         // socket, rendered on the loop (the socket's snapshot render is
         // byte-identical). Read-only; here for the same reason as
@@ -57,6 +61,51 @@ fn cache_identity(node: &mut Node, params: Option<&Value>) -> Response {
     node.register_identity(*identity.node_addr(), identity.pubkey_full());
     debug!(npub = %npub, "API cached identity");
     Response::ok(serde_json::json!({ "node_addr": identity.node_addr().to_string() }))
+}
+
+/// Allow one device key to punch a direct link with this node for one call.
+///
+/// Params: `{"npub": "npub1...", "call_id": "...", "ttl_s": 90, "dial": true}`.
+/// `dial` (default false) also starts the punch from this side. The same
+/// npub and call id again refreshes the expiry. The peer is shown this
+/// node's public (reflexive) address only, never a local one.
+async fn call_allow(node: &mut Node, params: Option<&Value>) -> Response {
+    let Some(params) = params else {
+        return Response::error("missing params for call_allow");
+    };
+    let Some(npub) = params.get("npub").and_then(|v| v.as_str()) else {
+        return Response::error("missing 'npub' parameter");
+    };
+    let Some(call_id) = params.get("call_id").and_then(|v| v.as_str()) else {
+        return Response::error("missing 'call_id' parameter");
+    };
+    let Some(ttl_s) = params.get("ttl_s").and_then(|v| v.as_u64()) else {
+        return Response::error("missing 'ttl_s' parameter");
+    };
+    let dial = params
+        .get("dial")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match node.api_call_allow(npub, call_id, ttl_s, dial).await {
+        Ok(data) => Response::ok(data),
+        Err(msg) => Response::error(msg),
+    }
+}
+
+/// Remove a call's grants and drop the call peer's link.
+///
+/// Params: `{"call_id": "..."}`
+async fn call_revoke(node: &mut Node, params: Option<&Value>) -> Response {
+    let Some(call_id) = params
+        .and_then(|p| p.get("call_id"))
+        .and_then(|v| v.as_str())
+    else {
+        return Response::error("missing 'call_id' parameter");
+    };
+    match node.api_call_revoke(call_id).await {
+        Ok(data) => Response::ok(data),
+        Err(msg) => Response::error(msg),
+    }
 }
 
 /// Whether this node hangs off a spanning tree: `{"is_root": bool, "depth": n}`.

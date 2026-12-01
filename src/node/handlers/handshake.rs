@@ -2464,6 +2464,7 @@ impl Node {
                     .retry_pending
                     .remove(&peer_node_addr);
                 self.register_identity(peer_node_addr, verified_identity.pubkey_full());
+                self.note_call_peer(peer_node_addr, &verified_identity.npub());
 
                 debug!(
                     peer = %self.peer_display_name(&peer_node_addr),
@@ -2574,6 +2575,7 @@ impl Node {
                 .retry_pending
                 .remove(&peer_node_addr);
             self.register_identity(peer_node_addr, verified_identity.pubkey_full());
+            self.note_call_peer(peer_node_addr, &verified_identity.npub());
 
             debug!(
                 peer = %self.peer_display_name(&peer_node_addr),

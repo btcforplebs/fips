@@ -2830,3 +2830,163 @@ async fn unparseable_offer_allowlist_fails_closed() {
     assert!(!device_seen);
     assert!(!stranger);
 }
+
+// --- call grants: one stranger device answered for one call, reflexive only ---
+
+mod call_grant_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nostr::ToBech32;
+
+    use super::{UNCONNECTED_RELAY, deliver_offer, offer_between};
+    use crate::nostr::NostrRendezvous;
+
+    fn allowlisted_runtime(device: &nostr::Keys) -> Arc<NostrRendezvous> {
+        let config = crate::config::NostrRendezvousConfig {
+            offer_allowlist: vec![device.public_key().to_bech32().unwrap()],
+            ..Default::default()
+        };
+        Arc::new(NostrRendezvous::new_for_test_with_config(config))
+    }
+
+    async fn wait_seen(runtime: &NostrRendezvous, session: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !runtime.session_seen_for_test(session) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A grant lets exactly that caller's offer past the allowlist; another
+    /// stranger is still dropped, and a revoked grant is silent again.
+    #[tokio::test]
+    async fn grant_answers_only_the_granted_caller_until_revoked() {
+        let device = nostr::Keys::generate();
+        let runtime = allowlisted_runtime(&device);
+        let our_npub = runtime.npub_for_test().to_string();
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let notify = runtime.clone().spawn_notify_loop_for_test(rx);
+
+        let caller = nostr::Keys::generate();
+        let stranger = nostr::Keys::generate();
+        let caller_npub = caller.public_key().to_bech32().unwrap();
+        let stranger_npub = stranger.public_key().to_bech32().unwrap();
+        let device_npub = device.public_key().to_bech32().unwrap();
+
+        // Before any grant the caller is just a stranger.
+        let early = offer_between("caller-early", &caller_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &caller, &early).await;
+        // The loop is serial: once this device offer is seen, the early one
+        // has been gated without a grant.
+        let marker = offer_between("device-0", &device_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &device, &marker).await;
+        wait_seen(&runtime, "device-0").await;
+
+        runtime
+            .call_allow(caller.public_key(), "call-1", Duration::from_secs(60))
+            .unwrap();
+        let granted = offer_between("caller-granted", &caller_npub, &our_npub);
+        let other = offer_between("stranger", &stranger_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &caller, &granted).await;
+        deliver_offer(&runtime, &tx, &stranger, &other).await;
+        let marker = offer_between("device-1", &device_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &device, &marker).await;
+        wait_seen(&runtime, "device-1").await;
+        wait_seen(&runtime, "caller-granted").await;
+
+        assert_eq!(runtime.call_revoke("call-1"), vec![caller.public_key()]);
+        let late = offer_between("caller-revoked", &caller_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &caller, &late).await;
+        let marker = offer_between("device-2", &device_npub, &our_npub);
+        deliver_offer(&runtime, &tx, &device, &marker).await;
+        wait_seen(&runtime, "device-2").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        notify.abort();
+
+        assert!(
+            !runtime.session_seen_for_test("caller-early"),
+            "no grant yet: dropped"
+        );
+        assert!(
+            runtime.session_seen_for_test("caller-granted"),
+            "granted caller is answered"
+        );
+        assert!(
+            !runtime.session_seen_for_test("stranger"),
+            "a grant opens one key only"
+        );
+        assert!(
+            !runtime.session_seen_for_test("caller-revoked"),
+            "revoked grant: dropped"
+        );
+        assert!(
+            runtime.session_seen_for_test("device-2"),
+            "own device still answered"
+        );
+    }
+
+    /// A granted peer is never an own device: our answer to it carries no
+    /// local candidate, while the same node shares its LAN address with an
+    /// allowlisted device (the positive control).
+    #[tokio::test]
+    async fn answer_to_a_granted_caller_carries_no_lan_address() {
+        let device = nostr::Keys::generate();
+        let lan: std::net::IpAddr = "192.168.4.82".parse().unwrap();
+        let config = crate::config::NostrRendezvousConfig {
+            offer_allowlist: vec![device.public_key().to_bech32().unwrap()],
+            dm_relays: vec![UNCONNECTED_RELAY.to_string()],
+            advert_relays: Vec::new(),
+            stun_servers: Vec::new(),
+            share_local_candidates: true,
+            local_candidate_ips: vec![lan],
+            attempt_timeout_secs: 1,
+            ..Default::default()
+        };
+        let runtime = Arc::new(NostrRendezvous::new_for_test_with_config(config));
+        runtime
+            .add_unconnected_relay_for_test(UNCONNECTED_RELAY)
+            .await;
+        let our_npub = runtime.npub_for_test().to_string();
+
+        let device_npub = device.public_key().to_bech32().unwrap();
+        let theirs = offer_between("device-session", &device_npub, &our_npub);
+        let _ = runtime
+            .clone()
+            .handle_incoming_offer_for_test(theirs, device.public_key(), device_npub)
+            .await;
+
+        let caller = nostr::Keys::generate();
+        let caller_npub = caller.public_key().to_bech32().unwrap();
+        runtime
+            .call_allow(caller.public_key(), "call-1", Duration::from_secs(60))
+            .unwrap();
+        let theirs = offer_between("caller-session", &caller_npub, &our_npub);
+        let _ = runtime
+            .clone()
+            .handle_incoming_offer_for_test(theirs, caller.public_key(), caller_npub.clone())
+            .await;
+
+        let answers = runtime.sent_answers_for_test();
+        let to_device = answers
+            .iter()
+            .find(|a| a.recipient_npub != caller_npub)
+            .expect("the device is answered");
+        let to_caller = answers
+            .iter()
+            .find(|a| a.recipient_npub == caller_npub)
+            .expect("the granted caller is answered");
+        assert!(
+            to_device
+                .local_addresses
+                .iter()
+                .any(|a| a.ip == "192.168.4.82"),
+            "positive control: an own device gets the LAN candidate"
+        );
+        assert!(
+            to_caller.local_addresses.is_empty(),
+            "a granted caller must never get a LAN candidate, got {:?}",
+            to_caller.local_addresses
+        );
+        assert!(to_caller.reflexive_address.is_none());
+    }
+}

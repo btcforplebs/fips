@@ -21,6 +21,17 @@ impl Node {
         let msg_type = plaintext[0];
         let payload = &plaintext[1..];
 
+        // A call peer takes no part in the tree, the filters or lookups: what
+        // it would announce or ask is dropped (see `Node::call_peers`).
+        if matches!(msg_type, 0x10 | 0x20 | 0x30 | 0x31) && self.is_call_peer(from) {
+            debug!(
+                peer = %self.peer_display_name(from),
+                msg_type,
+                "Dropping tree/filter/lookup message from a call peer"
+            );
+            return;
+        }
+
         match msg_type {
             0x00 => {
                 // SessionDatagram

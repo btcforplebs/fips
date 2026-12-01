@@ -295,6 +295,12 @@ impl RendezvousDriver {
         let Some(bootstrap) = self.engine_arc() else {
             return Vec::new();
         };
+        // A peer reached only through a call grant is punched, never dialed
+        // at an address its own advert names: those can be LAN addresses
+        // (ours, from a hostile peer).
+        if bootstrap.is_call_grant_only(&peer_config.npub) {
+            return Vec::new();
+        }
         let endpoints = match bootstrap.advert_endpoints_for_peer(&peer_config.npub).await {
             Ok(endpoints) => endpoints,
             Err(err) => {

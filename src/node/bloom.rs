@@ -102,6 +102,16 @@ impl Node {
             return Ok(());
         }
 
+        // A call peer is told this node's own address and nothing else: the
+        // merged filter would name what we reach, our own devices among it.
+        let filter = if self.is_call_peer(peer_addr) {
+            let mut own = BloomFilter::new();
+            own.insert(self.node_addr());
+            own
+        } else {
+            filter
+        };
+
         // Build and encode
         let floor = self.seq_floor();
         let seq = self.bloom_state.next_sequence(peer_addr, floor);

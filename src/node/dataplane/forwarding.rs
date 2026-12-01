@@ -48,6 +48,24 @@ impl Node {
 
         let my_addr = *self.node_addr();
 
+        // A call peer only talks to this node, as itself: a datagram it sends
+        // on to anyone else, or under another node's address, is dropped
+        // before it warms the coordinate cache, and no routing error goes
+        // back (that would tell it what we can reach).
+        if self.is_call_peer(from)
+            && (datagram_ref.dest_addr != my_addr || datagram_ref.src_addr != *from)
+        {
+            self.metrics()
+                .forwarding
+                .record_reject_bytes(ForwardingReject::NoRoute, payload.len());
+            debug!(
+                from = %self.peer_display_name(from),
+                dest = %self.peer_display_name(&datagram_ref.dest_addr),
+                "Dropping transit SessionDatagram from a call peer"
+            );
+            return;
+        }
+
         // Coordinate cache warming from plaintext session-layer headers. Runs
         // ahead of both the delivery and the TTL decisions the core makes: the
         // coords a peer put on the wire are equally valid whichever way those

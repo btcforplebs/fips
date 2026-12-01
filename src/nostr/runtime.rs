@@ -19,6 +19,7 @@ use tracing::{debug, info, trace, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::advert::{AdvertAdmission, AdvertMachine, PublishPlan};
+use super::call_grants::{CallGrantError, CallGrantOutcome, CallGrants};
 use super::failure_state::FailureState;
 use super::handoff::EstablishedTraversal;
 use super::offer_admission::{AdmissionReject, OfferAdmission};
@@ -261,6 +262,9 @@ pub struct NostrRendezvous {
     /// Senders whose offers are answered, from `config.offer_allowlist`.
     /// `None` answers anyone.
     offer_allowlist: Option<HashSet<PublicKey>>,
+    /// Device keys allowed to swap offers with us for one call each, on top
+    /// of `offer_allowlist`. Never shared a local candidate.
+    call_grants: CallGrants,
     signal_gate: SignalGate,
     /// Limits the suspicious-offer warning to one a minute.
     refusal_warn: std::sync::Mutex<RefusalWarnGate>,
@@ -404,6 +408,7 @@ impl NostrRendezvous {
             #[cfg(test)]
             sent_signals: std::sync::Mutex::new(Vec::new()),
             offer_allowlist,
+            call_grants: CallGrants::new(pubkey),
             admission,
             signal_gate: SignalGate::new(Instant::now()),
             refusal_warn: std::sync::Mutex::new(RefusalWarnGate::default()),
@@ -1048,11 +1053,69 @@ impl NostrRendezvous {
         })
     }
 
-    /// Whether an offer from `sender` may be answered under `offer_allowlist`.
+    /// Whether an offer from `sender` may be answered: under
+    /// `offer_allowlist`, or under a live call grant.
     fn offer_sender_allowed(&self, sender: &PublicKey) -> bool {
         self.offer_allowlist
             .as_ref()
             .is_none_or(|allowed| allowed.contains(sender))
+            || self.call_grants.is_granted(sender, Instant::now())
+    }
+
+    /// Whether `peer` is reached only through a call grant: it holds a live
+    /// grant and is not named in `offer_allowlist`. Such a peer is shown our
+    /// reflexive address only, and its local candidates are not punched.
+    ///
+    /// Checked when a traversal starts, and again by the node when the punch
+    /// lands (the traversal carries `call_grant`): a grant revoked or expired
+    /// part-way through leaves no socket adopted.
+    fn call_grant_only(&self, peer: &PublicKey) -> bool {
+        let own_device = self
+            .offer_allowlist
+            .as_ref()
+            .is_some_and(|allowed| allowed.contains(peer));
+        !own_device && self.call_grants.is_granted(peer, Instant::now())
+    }
+
+    /// [`Self::call_grant_only`] by npub; false for an unparseable one.
+    pub fn is_call_grant_only(&self, npub: &str) -> bool {
+        PublicKey::parse(npub).is_ok_and(|key| self.call_grant_only(&key))
+    }
+
+    /// Allow `peer` to swap traversal offers with us for `call_id`, for `ttl`.
+    pub fn call_allow(
+        &self,
+        peer: PublicKey,
+        call_id: &str,
+        ttl: Duration,
+    ) -> Result<CallGrantOutcome, CallGrantError> {
+        self.call_grants.allow(peer, call_id, ttl, Instant::now())
+    }
+
+    /// Remove `call_id`'s grants; returns the keys that held them.
+    pub fn call_revoke(&self, call_id: &str) -> Vec<PublicKey> {
+        self.call_grants.revoke(call_id)
+    }
+
+    /// Remove the grants that have expired; returns their keys and call ids.
+    pub fn sweep_call_grants(&self) -> Vec<(PublicKey, String)> {
+        self.call_grants.sweep(Instant::now())
+    }
+
+    /// Whether `peer` is named in `offer_allowlist` (one of our own devices).
+    pub fn is_allowlisted(&self, peer: &PublicKey) -> bool {
+        self.offer_allowlist
+            .as_ref()
+            .is_some_and(|allowed| allowed.contains(peer))
+    }
+
+    /// `(call_id, npub, seconds left)` per live grant.
+    pub fn call_grant_rows(&self) -> Vec<(String, String, u64)> {
+        self.call_grants
+            .snapshot(Instant::now())
+            .into_iter()
+            .map(|(id, key, left)| (id, key.to_bech32().unwrap_or_default(), left))
+            .collect()
     }
 
     fn spawn_advertise_loop(self: Arc<Self>) -> JoinHandle<()> {
@@ -1279,6 +1342,7 @@ impl NostrRendezvous {
             return Err(BootstrapError::MissingRelays(peer_config.npub));
         }
 
+        let call_only = self.call_grant_only(&target_pubkey);
         let base_socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
         base_socket.set_nonblocking(true)?;
 
@@ -1289,11 +1353,13 @@ impl NostrRendezvous {
         let (reflexive_address, local_addresses, stun_server) = observe_traversal_addresses(
             &base_socket,
             &self.config.stun_servers,
-            self.config.share_local_candidates,
+            self.config.share_local_candidates && !call_only,
             &self.config.local_candidate_ips,
             super::stun::TRAVERSAL_STUN_TIMEOUT,
         )
         .await?;
+        let (reflexive_address, local_addresses) =
+            call_scope_candidates(call_only, reflexive_address, local_addresses);
         debug!(
             peer = %peer_short,
             reflexive = %reflexive_address.as_ref().map(|a| format!("{}:{}", a.ip, a.port)).unwrap_or_else(|| "-".into()),
@@ -1415,11 +1481,16 @@ impl NostrRendezvous {
             ));
         }
 
+        let (peer_local, peer_reflexive) = call_scope_remote(
+            call_only,
+            &answer.payload.local_addresses,
+            answer.payload.reflexive_address.as_ref(),
+        );
         let (remotes, tally) = planned_remote_endpoints(
             &offer.local_addresses,
             offer.reflexive_address.as_ref(),
-            &answer.payload.local_addresses,
-            answer.payload.reflexive_address.as_ref(),
+            peer_local,
+            peer_reflexive,
             &OnLinkPrefixes::read_system(),
         )?;
         self.log_punch_refusals(&tally, &peer_short, &short_id(&session_id));
@@ -1445,7 +1516,8 @@ impl NostrRendezvous {
 
         Ok(
             EstablishedTraversal::new(session_id, peer_config.npub, remote_addr, base_socket)
-                .with_transport_name("nostr-nat"),
+                .with_transport_name("nostr-nat")
+                .with_call_grant(call_only),
         )
     }
 
@@ -1618,6 +1690,7 @@ impl NostrRendezvous {
             return Err(BootstrapError::MissingRelays(offer.sender_npub.clone()));
         }
 
+        let call_only = self.call_grant_only(&sender);
         let base_socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
         base_socket.set_nonblocking(true)?;
         // This drains every datagram on the traversal socket until the STUN
@@ -1627,11 +1700,13 @@ impl NostrRendezvous {
         let (reflexive_address, local_addresses, stun_server) = observe_traversal_addresses(
             &base_socket,
             &self.config.stun_servers,
-            self.config.share_local_candidates,
+            self.config.share_local_candidates && !call_only,
             &self.config.local_candidate_ips,
             super::stun::TRAVERSAL_STUN_TIMEOUT,
         )
         .await?;
+        let (reflexive_address, local_addresses) =
+            call_scope_candidates(call_only, reflexive_address, local_addresses);
         let accepted = reflexive_address.is_some() || !local_addresses.is_empty();
         debug!(
             peer = %peer_short,
@@ -1670,11 +1745,16 @@ impl NostrRendezvous {
             return Ok(());
         }
 
+        let (peer_local, peer_reflexive) = call_scope_remote(
+            call_only,
+            &offer.local_addresses,
+            offer.reflexive_address.as_ref(),
+        );
         let (remotes, tally) = planned_remote_endpoints(
             &answer.local_addresses,
             answer.reflexive_address.as_ref(),
-            &offer.local_addresses,
-            offer.reflexive_address.as_ref(),
+            peer_local,
+            peer_reflexive,
             &OnLinkPrefixes::read_system(),
         )?;
         self.log_punch_refusals(&tally, &peer_short, &short_id(&offer.session_id));
@@ -1705,7 +1785,8 @@ impl NostrRendezvous {
                         remote_addr,
                         base_socket,
                     )
-                    .with_transport_name("nostr-nat"),
+                    .with_transport_name("nostr-nat")
+                    .with_call_grant(call_only),
                 });
             }
             Err(err) => {
@@ -2128,6 +2209,48 @@ pub(super) fn signal_relays(
     retain_pooled_relays(&merged, pool)
 }
 
+/// Our candidates for a traversal. Under a call grant only a public
+/// reflexive address is kept: no local candidate, and no reflexive address
+/// that is itself private (a STUN server inside the LAN would report one).
+fn call_scope_candidates(
+    call_only: bool,
+    reflexive: Option<super::types::TraversalAddress>,
+    local: Vec<super::types::TraversalAddress>,
+) -> (
+    Option<super::types::TraversalAddress>,
+    Vec<super::types::TraversalAddress>,
+) {
+    if !call_only {
+        return (reflexive, local);
+    }
+    (reflexive.filter(is_public_candidate), Vec::new())
+}
+
+/// The peer's candidates we punch. Under a call grant only its public
+/// reflexive address is used: its local candidates name addresses on its
+/// LAN (or, from a hostile peer, on ours), and are never punched.
+fn call_scope_remote<'a>(
+    call_only: bool,
+    local: &'a [super::types::TraversalAddress],
+    reflexive: Option<&'a super::types::TraversalAddress>,
+) -> (
+    &'a [super::types::TraversalAddress],
+    Option<&'a super::types::TraversalAddress>,
+) {
+    if !call_only {
+        return (local, reflexive);
+    }
+    (&[], reflexive.filter(|a| is_public_candidate(a)))
+}
+
+/// A candidate whose address parses and is neither private (RFC 1918, ULA)
+/// nor otherwise unpunchable (loopback, link-local, CGNAT, ...).
+fn is_public_candidate(addr: &super::types::TraversalAddress) -> bool {
+    addr.ip
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| !is_private_ip(ip) && !is_never_punchable_ip(ip))
+}
+
 /// An empty list answers anyone. A non-empty list answers only the keys that
 /// parse, so a list with no parseable entry refuses everyone: it fails
 /// closed rather than open.
@@ -2191,6 +2314,7 @@ impl NostrRendezvous {
             inflight_offers: Mutex::new(HashMap::new()),
             sent_signals: std::sync::Mutex::new(Vec::new()),
             offer_allowlist,
+            call_grants: CallGrants::new(pubkey),
             admission,
             signal_gate: SignalGate::new(Instant::now()),
             refusal_warn: std::sync::Mutex::new(RefusalWarnGate::default()),
@@ -2248,6 +2372,17 @@ impl NostrRendezvous {
             .iter()
             .filter_map(|json| serde_json::from_str::<TraversalOffer>(json).ok())
             .filter(|offer| offer.message_type == "offer")
+            .collect()
+    }
+
+    /// The traversal answers `send_signal` has published, in order.
+    pub(crate) fn sent_answers_for_test(&self) -> Vec<TraversalAnswer> {
+        self.sent_signals
+            .lock()
+            .expect("sent_signals lock")
+            .iter()
+            .filter_map(|json| serde_json::from_str::<TraversalAnswer>(json).ok())
+            .filter(|answer| answer.message_type == "answer")
             .collect()
     }
 
@@ -2365,5 +2500,71 @@ impl NostrRendezvous {
     /// or a running traversal task.
     pub(crate) fn push_event_for_test(&self, event: BootstrapEvent) {
         let _ = self.event_tx.send(event);
+    }
+}
+
+#[cfg(test)]
+mod call_scope_tests {
+    use super::super::types::TraversalAddress;
+    use super::{call_scope_candidates, call_scope_remote};
+
+    fn a(ip: &str) -> TraversalAddress {
+        TraversalAddress {
+            protocol: "udp".into(),
+            ip: ip.into(),
+            port: 4000,
+        }
+    }
+
+    #[test]
+    fn own_device_keeps_every_candidate() {
+        let (r, l) = call_scope_candidates(false, Some(a("192.168.1.2")), vec![a("10.0.0.2")]);
+        assert_eq!(r, Some(a("192.168.1.2")));
+        assert_eq!(l, vec![a("10.0.0.2")]);
+        let local = [a("192.168.1.9")];
+        let refl = a("172.16.0.1");
+        let (l, r) = call_scope_remote(false, &local, Some(&refl));
+        assert_eq!(l.len(), 1);
+        assert_eq!(r, Some(&refl));
+    }
+
+    #[test]
+    fn call_grant_never_shares_or_punches_a_lan_address() {
+        let lan = vec![
+            a("192.168.1.2"),
+            a("10.1.2.3"),
+            a("fd00::1"),
+            a("169.254.1.1"),
+        ];
+        let (r, l) = call_scope_candidates(true, Some(a("8.8.4.4")), lan.clone());
+        assert_eq!(r, Some(a("8.8.4.4")), "a public reflexive address is kept");
+        assert!(
+            l.is_empty(),
+            "no local candidate is ever shared under a grant"
+        );
+        for private in [
+            "192.168.1.2",
+            "10.0.0.1",
+            "172.16.5.5",
+            "100.64.0.1",
+            "127.0.0.1",
+            "fd00::1",
+        ] {
+            let (r, _) = call_scope_candidates(true, Some(a(private)), Vec::new());
+            assert_eq!(
+                r, None,
+                "{private} as our reflexive address must not be shared"
+            );
+            let refl = a(private);
+            let (l, r) = call_scope_remote(true, &lan, Some(&refl));
+            assert!(l.is_empty(), "a peer's local candidates are never punched");
+            assert_eq!(
+                r, None,
+                "{private} as the peer's reflexive address must not be punched"
+            );
+        }
+        let refl = a("1.1.1.1");
+        let (_, r) = call_scope_remote(true, &lan, Some(&refl));
+        assert_eq!(r, Some(&refl));
     }
 }

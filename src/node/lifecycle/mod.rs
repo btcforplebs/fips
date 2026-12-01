@@ -1,5 +1,6 @@
 //! Node lifecycle management: start, stop, and peer connection initiation.
 
+mod calls;
 pub(crate) mod supervisor;
 
 use super::{Node, NodeError, NodeState};
@@ -1081,6 +1082,7 @@ impl Node {
         // cheap atomic store. One-tick lag is acceptable: the inbound
         // msg1 gate in handshake.rs remains the authoritative cap.
         bootstrap.set_outbound_admission(self.outbound_admission_check());
+        self.sweep_expired_call_grants(&bootstrap).await;
         self.push_advert_protection();
         bootstrap.maintain_advert_cache();
         let peers = &self.peers;
@@ -1095,6 +1097,21 @@ impl Node {
         for event in bootstrap.drain_events().await {
             match event {
                 BootstrapEvent::Established { traversal } => {
+                    // A punch run under a call grant is adopted only while
+                    // the grant still holds. One revoked or expired during
+                    // the punch left no peer for the revoke to drop, so this
+                    // is the last place to stop it; dropping the traversal
+                    // closes its socket.
+                    if traversal.call_grant && !bootstrap.is_call_grant_only(&traversal.peer_npub) {
+                        info!(
+                            peer_npub = %traversal.peer_npub,
+                            session_id = %traversal.session_id,
+                            "Dropping established call traversal: its grant ended during the punch"
+                        );
+                        drop(traversal);
+                        continue;
+                    }
+                    let call_grant = traversal.call_grant;
                     if !self.outbound_admission_check() {
                         debug!(
                             peer_npub = %traversal.peer_npub,
@@ -1162,6 +1179,10 @@ impl Node {
                     }
                     match self.adopt_established_traversal(traversal).await {
                         Ok(handoff) => {
+                            if call_grant && let Ok(identity) = PeerIdentity::from_npub(&peer_npub)
+                            {
+                                self.call_peers.insert(*identity.node_addr());
+                            }
                             // `local_addr` lets an operator join a host socket
                             // table (ss/netstat) against our adoption events.
                             // `transport_id` separates several peers sharing one
