@@ -471,3 +471,65 @@ async fn a_call_peer_reaches_this_node_and_nothing_else() {
 
     cleanup_nodes(&mut nodes).await;
 }
+
+/// Two call peers (each marked on the other side, with no cached coords for
+/// each other) still set up an end-to-end session over their direct link,
+/// and TUN packets addressed to each node reach its TUN both ways: the gate
+/// drops only what is meant for someone else.
+#[tokio::test]
+async fn call_peers_still_carry_a_session_and_tun_traffic_both_ways() {
+    use crate::node::tests::spanning_tree::{
+        cleanup_nodes, process_available_packets, run_tree_test,
+    };
+    use std::time::Duration;
+
+    let mut nodes = run_tree_test(2, &[(0, 1)], false).await;
+    let a = *nodes[0].node.node_addr();
+    let b = *nodes[1].node.node_addr();
+    nodes[0].node.call_peers.insert(b);
+    nodes[1].node.call_peers.insert(a);
+    let b_key = nodes[1].node.identity().pubkey_full();
+
+    nodes[0].node.initiate_session(b, b_key).await.unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        process_available_packets(&mut nodes).await;
+    }
+    assert!(
+        nodes[0]
+            .node
+            .get_session(&b)
+            .unwrap()
+            .state()
+            .is_established()
+    );
+    assert!(
+        nodes[1]
+            .node
+            .get_session(&a)
+            .unwrap()
+            .state()
+            .is_established()
+    );
+
+    let (a_fips, b_fips) = (
+        crate::FipsAddress::from_node_addr(&a),
+        crate::FipsAddress::from_node_addr(&b),
+    );
+    for (from, to, src, dst) in [(0, 1, &a_fips, &b_fips), (1, 0, &b_fips, &a_fips)] {
+        let (tun_tx, tun_rx) = std::sync::mpsc::channel();
+        nodes[to].node.supervisor.tun_tx = Some(tun_tx);
+        let packet = super::session::build_ipv6_packet(src, dst, b"call-media");
+        nodes[from].node.handle_tun_outbound(packet.clone()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        process_available_packets(&mut nodes).await;
+        let got: Vec<Vec<u8>> = std::iter::from_fn(|| tun_rx.try_recv().ok()).collect();
+        assert_eq!(
+            got,
+            vec![packet],
+            "node {from} -> node {to} reaches the TUN"
+        );
+    }
+
+    cleanup_nodes(&mut nodes).await;
+}
