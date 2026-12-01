@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::config::{NostrRendezvousConfig, PeerAddress, PeerConfig};
-use crate::nostr::{NostrRendezvous, OverlayEndpointAdvert, OverlayTransportKind};
+use crate::nostr::{BootstrapEvent, NostrRendezvous, OverlayEndpointAdvert, OverlayTransportKind};
 use std::sync::Arc;
 
 fn engine_with_allowlist(own: &[String]) -> Arc<NostrRendezvous> {
@@ -239,4 +239,235 @@ async fn call_peer_is_never_dialed_at_its_advert_addresses() {
         .nostr_peer_fallback_addresses(&peer(&caller_npub), &existing, &cfg, 1)
         .await;
     assert!(got.iter().any(|a| a.addr == "192.168.1.1:2121"), "{got:?}");
+}
+
+/// A node that adopts sockets: running, with a packet channel.
+fn running_node() -> (Node, crate::transport::PacketRx) {
+    let mut node = make_node();
+    let (tx, rx) = packet_channel(64);
+    node.supervisor.packet_tx = Some(tx);
+    node.supervisor.state = NodeState::Running;
+    (node, rx)
+}
+
+fn call_traversal(npub: String) -> crate::nostr::EstablishedTraversal {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    crate::nostr::EstablishedTraversal::new(
+        "call-sess",
+        npub,
+        "127.0.0.1:9".parse().unwrap(),
+        socket,
+    )
+    .with_transport_name("nostr-nat")
+    .with_call_grant(true)
+}
+
+/// A grant revoked while its punch runs leaves nothing behind: the punch
+/// that lands afterwards is not adopted, so no transport, no link and no
+/// handshake to the stranger.
+#[tokio::test]
+async fn a_grant_revoked_during_the_punch_adopts_nothing() {
+    let (mut node, _rx) = running_node();
+    let own = Identity::generate();
+    let engine = engine_with_allowlist(&[own.npub()]);
+    node.supervisor.nostr_rendezvous.set_engine(engine.clone());
+    let stranger = Identity::generate();
+    let addr = *PeerIdentity::from_npub(&stranger.npub())
+        .unwrap()
+        .node_addr();
+
+    // Positive control: with the grant live, the same punch is adopted.
+    node.api_call_allow(&stranger.npub(), "c1", 60, false)
+        .await
+        .unwrap();
+    let transports = node.transports.len();
+    let connections = node.connection_count();
+    engine.push_event_for_test(BootstrapEvent::Established {
+        traversal: call_traversal(stranger.npub()),
+    });
+    node.poll_nostr_rendezvous().await;
+    assert_eq!(node.transports.len(), transports + 1, "live grant: adopted");
+    assert_eq!(
+        node.connection_count(),
+        connections + 1,
+        "live grant: handshake starts"
+    );
+    assert!(
+        node.is_call_peer(&addr),
+        "adopted under a grant: a call peer"
+    );
+
+    let mut node = running_node().0;
+    node.supervisor.nostr_rendezvous.set_engine(engine.clone());
+    node.api_call_allow(&stranger.npub(), "c2", 60, false)
+        .await
+        .unwrap_err(); // still held by c1
+    engine.call_revoke("c1");
+    node.api_call_allow(&stranger.npub(), "c2", 60, false)
+        .await
+        .unwrap();
+    // The punch starts under the grant, then the call ends before it lands.
+    let data = node.api_call_revoke("c2").await.unwrap();
+    assert_eq!(data["disconnected"], 0, "no peer yet to drop");
+    let transports = node.transports.len();
+    let links = node.link_count();
+    let connections = node.connection_count();
+    engine.push_event_for_test(BootstrapEvent::Established {
+        traversal: call_traversal(stranger.npub()),
+    });
+    node.poll_nostr_rendezvous().await;
+    assert_eq!(node.transports.len(), transports, "no transport adopted");
+    assert_eq!(node.link_count(), links, "no link");
+    assert_eq!(node.connection_count(), connections, "no handshake");
+    assert!(node.get_peer(&addr).is_none(), "no peer");
+    assert!(!node.is_call_peer(&addr));
+}
+
+/// An expired grant does the same as a revoked one.
+#[tokio::test]
+async fn a_grant_expired_during_the_punch_adopts_nothing() {
+    let (mut node, _rx) = running_node();
+    let engine = engine_with_allowlist(&[Identity::generate().npub()]);
+    node.supervisor.nostr_rendezvous.set_engine(engine.clone());
+    let stranger = Identity::generate();
+    node.api_call_allow(&stranger.npub(), "c1", 1, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let transports = node.transports.len();
+    engine.push_event_for_test(BootstrapEvent::Established {
+        traversal: call_traversal(stranger.npub()),
+    });
+    node.poll_nostr_rendezvous().await;
+    assert_eq!(node.transports.len(), transports, "no transport adopted");
+}
+
+/// A link promoted under a live grant is a call peer; one of our own
+/// devices holding a grant is not.
+#[tokio::test]
+async fn promotion_under_a_grant_marks_a_call_peer() {
+    let mut node = make_node();
+    let link_a = LinkId::new(1);
+    let stranger = seed_completed_connection(&mut node, link_a, TransportId::new(1), 1000);
+    let link_b = LinkId::new(2);
+    let device = seed_completed_connection(&mut node, link_b, TransportId::new(1), 1000);
+    let engine = engine_with_allowlist(&[device.npub()]);
+    node.supervisor.nostr_rendezvous.set_engine(engine.clone());
+    node.api_call_allow(&stranger.npub(), "c1", 60, false)
+        .await
+        .unwrap();
+    node.api_call_allow(&device.npub(), "c2", 60, false)
+        .await
+        .unwrap();
+    node.promote_connection(link_a, stranger, 2000).unwrap();
+    node.promote_connection(link_b, device, 2000).unwrap();
+    assert!(node.is_call_peer(stranger.node_addr()));
+    assert!(!node.may_send_tree_announce(stranger.node_addr()));
+    assert!(!node.is_call_peer(device.node_addr()), "own device");
+    assert!(node.may_send_tree_announce(device.node_addr()));
+}
+
+/// The app added the peer itself before the call: a revoke ends the grant
+/// but leaves the app's runtime peer and its link.
+#[tokio::test]
+async fn revoke_leaves_a_runtime_peer_the_app_added() {
+    let mut node = make_node();
+    let engine = engine_with_allowlist(&[]);
+    node.supervisor.nostr_rendezvous.set_engine(engine.clone());
+    let peer = Identity::generate();
+    node.api_add_nostr_peer(&peer.npub()).await.unwrap();
+    node.api_call_allow(&peer.npub(), "c1", 60, true)
+        .await
+        .unwrap();
+    let data = node.api_call_revoke("c1").await.unwrap();
+    assert_eq!(data["revoked"], 1);
+    assert!(has_peer(&node, &peer.npub()), "app's runtime peer kept");
+    assert_eq!(node.runtime_peers.len(), 1);
+}
+
+/// On M in P -- M -- C, with C a call peer: C's tree, filter and lookup
+/// messages are dropped, C is sent M's own address as its whole filter and
+/// never M's tree position, and nothing C sends goes past M.
+#[tokio::test]
+async fn a_call_peer_reaches_this_node_and_nothing_else() {
+    use crate::node::tests::spanning_tree::{cleanup_nodes, run_tree_test};
+    use crate::proto::bloom::{BloomFilter, FilterAnnounce};
+    use crate::proto::link::SessionDatagram;
+
+    let mut nodes = run_tree_test(3, &[(0, 1), (1, 2)], false).await;
+    let p = *nodes[0].node.node_addr();
+    let m = *nodes[1].node.node_addr();
+    let c = *nodes[2].node.node_addr();
+    let node = &mut nodes[1].node;
+    assert!(node.get_peer(&c).is_some() && node.get_peer(&p).is_some());
+
+    // Positive control before C is marked: its datagram to P is forwarded.
+    let dg = SessionDatagram::new(c, p, vec![0u8; 16]).encode();
+    let fwd = node.metrics().forwarding.forwarded_packets.get();
+    node.dispatch_link_message(&c, &dg, false).await;
+    assert_eq!(
+        node.metrics().forwarding.forwarded_packets.get(),
+        fwd + 1,
+        "control: C's transit is forwarded while C is a normal peer"
+    );
+
+    node.call_peers.insert(c);
+    assert!(!node.may_send_tree_announce(&c), "no tree position to C");
+
+    // Transit from C, or a datagram claiming another source, stops at M.
+    let fwd = node.metrics().forwarding.forwarded_packets.get();
+    let dropped = node.metrics().forwarding.drop_no_route_packets.get();
+    node.dispatch_link_message(&c, &dg, false).await;
+    let spoofed = SessionDatagram::new(p, m, vec![0u8; 16]).encode();
+    node.dispatch_link_message(&c, &spoofed, false).await;
+    assert_eq!(node.metrics().forwarding.forwarded_packets.get(), fwd);
+    assert_eq!(
+        node.metrics().forwarding.drop_no_route_packets.get(),
+        dropped + 2
+    );
+
+    // Tree, filter and lookup messages from C never reach their handlers.
+    let tree_rx = node.metrics().tree.received.get();
+    let bloom_rx = node.metrics().bloom.received.get();
+    let lookup_rx = node.metrics().lookup.req_received.get();
+    for msg_type in [0x10u8, 0x30, 0x31] {
+        node.dispatch_link_message(&c, &[msg_type, 0, 0, 0], false)
+            .await;
+    }
+    let seq = node.get_peer(&c).unwrap().filter_sequence() + 1;
+    let mut big = BloomFilter::new();
+    big.insert(&make_node_addr(0xcd));
+    let announce = FilterAnnounce::new(big.clone(), seq).encode().unwrap();
+    let before = node.get_peer(&c).unwrap().inbound_filter().cloned();
+    node.dispatch_link_message(&c, &announce, false).await;
+    assert_eq!(node.metrics().tree.received.get(), tree_rx);
+    assert_eq!(node.metrics().bloom.received.get(), bloom_rx);
+    assert_eq!(node.metrics().lookup.req_received.get(), lookup_rx);
+    assert_eq!(
+        node.get_peer(&c).unwrap().inbound_filter().cloned(),
+        before,
+        "C's filter is not stored"
+    );
+    // Positive control: P's tree messages still reach the handler.
+    node.dispatch_link_message(&p, &[0x10, 0, 0, 0], false)
+        .await;
+    assert_eq!(node.metrics().tree.received.get(), tree_rx + 1);
+
+    // The filter sent to C names M alone, whatever M reaches.
+    let other = make_node_addr(0xee);
+    node.bloom_state.add_leaf_dependent(other);
+    node.bloom_state.set_update_debounce_ms(0);
+    node.bloom_state.mark_update_needed(c);
+    let full = node.bloom_state.base_filter();
+    assert!(
+        full.contains(&other),
+        "control: the merged filter names more"
+    );
+    node.send_filter_announce_to_peer(&c, full).await.unwrap();
+    let sent = node.bloom_state.last_sent_filter(&c).unwrap().clone();
+    let mut own = BloomFilter::new();
+    own.insert(&m);
+    assert_eq!(sent, own, "C is told M's own address only");
+
+    cleanup_nodes(&mut nodes).await;
 }

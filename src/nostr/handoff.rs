@@ -67,6 +67,10 @@ pub struct EstablishedTraversal {
     pub transport_name: Option<String>,
     /// Optional UDP transport tuning overrides.
     pub transport_config: Option<UdpConfig>,
+    /// The punch ran under a call grant (the peer is not one of our own
+    /// devices). The node checks the grant again before it adopts the
+    /// socket: one revoked or expired during the punch is not adopted.
+    pub call_grant: bool,
 }
 
 impl EstablishedTraversal {
@@ -84,7 +88,14 @@ impl EstablishedTraversal {
             socket,
             transport_name: None,
             transport_config: None,
+            call_grant: false,
         }
+    }
+
+    /// Mark the traversal as punched under a call grant.
+    pub fn with_call_grant(mut self, call_grant: bool) -> Self {
+        self.call_grant = call_grant;
+        self
     }
 
     /// Attach an explicit transport name to the adopted UDP transport.

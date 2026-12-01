@@ -10,9 +10,9 @@ use nostr::nips::nip19::ToBech32;
 use nostr::prelude::PublicKey;
 use tracing::{debug, info};
 
-use crate::PeerIdentity;
 use crate::node::Node;
 use crate::nostr::NostrRendezvous;
+use crate::{NodeAddr, PeerIdentity};
 
 impl Node {
     /// Allow `npub` to punch a direct link with us for `call_id`, for
@@ -43,8 +43,20 @@ impl Node {
         );
         let mut dialed = serde_json::Value::Null;
         if dial {
+            let addr = *PeerIdentity::from_npub(npub)
+                .map_err(|e| format!("invalid npub: {e}"))?
+                .node_addr();
+            let already = self.runtime_peers.iter().any(|(a, _)| *a == addr)
+                || self.config().peers().iter().any(|p| {
+                    PeerIdentity::from_npub(&p.npub).is_ok_and(|id| *id.node_addr() == addr)
+                });
             match self.api_add_nostr_peer(npub).await {
-                Ok(value) => dialed = value,
+                Ok(value) => {
+                    if !already {
+                        self.call_dialed.insert(addr);
+                    }
+                    dialed = value;
+                }
                 Err(err) => {
                     // A grant that cannot dial is no use to the caller; take
                     // it back so nothing answers for a call that never set up.
@@ -113,14 +125,49 @@ impl Node {
             let dropped = self.drop_call_peer(engine, &key).await;
             info!(call = %call_id, dropped, "call grant expired");
         }
+        self.prune_call_peers();
+    }
+
+    /// Whether `addr` is linked only through a call grant (see
+    /// `Node::call_peers`).
+    pub(in crate::node) fn is_call_peer(&self, addr: &NodeAddr) -> bool {
+        self.call_peers.contains(addr)
+    }
+
+    /// Mark a newly promoted peer as a call peer when it holds a live grant
+    /// and is not one of our own devices. Only ever adds: a peer marked when
+    /// its punch was adopted stays marked even if its grant ended since.
+    pub(in crate::node) fn note_call_peer(&mut self, addr: NodeAddr, npub: &str) {
+        let granted = self
+            .supervisor
+            .nostr_rendezvous
+            .engine_arc()
+            .is_some_and(|engine| engine.is_call_grant_only(npub));
+        if granted && self.call_peers.insert(addr) {
+            debug!(peer = %short(npub), "call peer linked: tree, filters and transit closed to it");
+        }
+    }
+
+    /// Forget call peers with neither a link nor a handshake in flight.
+    fn prune_call_peers(&mut self) {
+        let stale: Vec<NodeAddr> = self
+            .call_peers
+            .iter()
+            .filter(|addr| !self.peers.contains_key(addr) && !self.is_connecting_to_peer(addr))
+            .copied()
+            .collect();
+        for addr in stale {
+            self.call_peers.remove(&addr);
+        }
     }
 
     /// Forget a call peer whose grant ended: take it off the runtime peer
     /// list and close its link. Returns whether a link was closed.
     ///
-    /// Left alone: one of our own devices (named in `offer_allowlist`) and a
-    /// start-time configured peer, since neither needed the grant to be
-    /// reached; and a key that still holds another live grant.
+    /// Left alone: one of our own devices (named in `offer_allowlist`), a
+    /// start-time configured peer and a runtime peer the app added before the
+    /// grant, since none of them needed the grant to be reached; and a key
+    /// that still holds another live grant.
     async fn drop_call_peer(&mut self, engine: &NostrRendezvous, key: &PublicKey) -> bool {
         if engine.is_allowlisted(key) {
             return false;
@@ -133,7 +180,14 @@ impl Node {
         let is = |p: &crate::config::PeerConfig| {
             PeerIdentity::from_npub(&p.npub).is_ok_and(|id| *id.node_addr() == addr)
         };
-        if let Some(pos) = self.runtime_peers.iter().position(|(a, _)| *a == addr) {
+        let runtime_pos = self.runtime_peers.iter().position(|(a, _)| *a == addr);
+        if runtime_pos.is_some() && !self.call_dialed.contains(&addr) {
+            // The app added this peer itself, before the grant: it does not
+            // end with the call.
+            return false;
+        }
+        self.call_dialed.remove(&addr);
+        if let Some(pos) = runtime_pos {
             self.runtime_peers.remove(pos);
             let peers: Vec<_> = self
                 .config()

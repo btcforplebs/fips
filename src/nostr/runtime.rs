@@ -1066,9 +1066,9 @@ impl NostrRendezvous {
     /// grant and is not named in `offer_allowlist`. Such a peer is shown our
     /// reflexive address only, and its local candidates are not punched.
     ///
-    /// Checked when a traversal starts. A grant that is revoked part-way
-    /// through leaves the attempt in flight; the node drops its link when it
-    /// sweeps the revoke.
+    /// Checked when a traversal starts, and again by the node when the punch
+    /// lands (the traversal carries `call_grant`): a grant revoked or expired
+    /// part-way through leaves no socket adopted.
     fn call_grant_only(&self, peer: &PublicKey) -> bool {
         let own_device = self
             .offer_allowlist
@@ -1516,7 +1516,8 @@ impl NostrRendezvous {
 
         Ok(
             EstablishedTraversal::new(session_id, peer_config.npub, remote_addr, base_socket)
-                .with_transport_name("nostr-nat"),
+                .with_transport_name("nostr-nat")
+                .with_call_grant(call_only),
         )
     }
 
@@ -1784,7 +1785,8 @@ impl NostrRendezvous {
                         remote_addr,
                         base_socket,
                     )
-                    .with_transport_name("nostr-nat"),
+                    .with_transport_name("nostr-nat")
+                    .with_call_grant(call_only),
                 });
             }
             Err(err) => {

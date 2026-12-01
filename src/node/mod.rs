@@ -569,6 +569,17 @@ pub struct Node {
     /// it was last dialed (ms). Capped at `MAX_RUNTIME_PEERS`; start-time
     /// peers are never on it.
     runtime_peers: std::collections::VecDeque<(NodeAddr, u64)>,
+    /// Peers linked only through a call grant (see `lifecycle/calls.rs`).
+    /// Such a peer reaches this node and nothing else: its TreeAnnounce,
+    /// FilterAnnounce and lookups are dropped, it is sent our own address as
+    /// its whole filter and never our tree position, and it forwards no
+    /// transit either way. Marked when its punch is adopted or its link is
+    /// promoted under a live grant; pruned once it has neither a link nor a
+    /// handshake in flight.
+    call_peers: std::collections::HashSet<NodeAddr>,
+    /// Runtime peers that `call_allow` with `dial` added. A revoke takes
+    /// only these off the runtime peer list, never one the app added.
+    call_dialed: std::collections::HashSet<NodeAddr>,
 
     // === Per-Peer Control Machines ===
     /// Per-peer lifecycle control FSMs, keyed by the stable `LinkId` that spans
@@ -1001,6 +1012,8 @@ impl Node {
             child_exit_rx: None,
             embedded_control: None,
             runtime_peers: std::collections::VecDeque::new(),
+            call_peers: std::collections::HashSet::new(),
+            call_dialed: std::collections::HashSet::new(),
             peer_machines: HashMap::new(),
             peer_timers: HashMap::new(),
             peers: HashMap::new(),
@@ -1178,6 +1191,8 @@ impl Node {
             child_exit_rx: None,
             embedded_control: None,
             runtime_peers: std::collections::VecDeque::new(),
+            call_peers: std::collections::HashSet::new(),
+            call_dialed: std::collections::HashSet::new(),
             peer_machines: HashMap::new(),
             peer_timers: HashMap::new(),
             peers: HashMap::new(),
@@ -3565,13 +3580,19 @@ impl Node {
 
     /// Whether this node may send its TreeAnnounce to `peer_addr`.
     ///
-    /// Always true for a normal node. A leaf-only node announces only to its
-    /// own parent: a peer that never receives our TreeAnnounce has no
+    /// Never to a call peer. Otherwise always true for a normal node. A
+    /// leaf-only node announces only to its own parent: a peer that never
+    /// receives our TreeAnnounce has no
     /// ancestry for us, so it cannot pick us as its parent and its greedy
     /// tree routing never selects us as a next hop. The parent still learns
     /// we are its child and routes our own traffic down to us. A leaf that is
     /// its own root announces to nobody and stays reachable by direct peers.
     pub(crate) fn may_send_tree_announce(&self, peer_addr: &NodeAddr) -> bool {
+        // A call peer never learns our tree position: our coordinates name
+        // our own devices, and it must not attach under us.
+        if self.is_call_peer(peer_addr) {
+            return false;
+        }
         if !self.is_leaf_only() {
             return true;
         }
