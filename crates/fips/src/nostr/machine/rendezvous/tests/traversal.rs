@@ -1334,3 +1334,76 @@ fn a_responder_punch_success_clears_the_peers_cooldown() {
         "defect: before={before:?} after={after:?} status_published={published}"
     );
 }
+
+// --- configured local candidates (NV patch J) --------------------------
+
+/// Params that share local candidates, with `ips` configured.
+fn sharing(ips: &[&str]) -> Params {
+    let mut p = params(10);
+    p.share_local_candidates = true;
+    p.local_candidate_ips = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+    p
+}
+
+#[test]
+fn configured_local_candidate_ips_replace_the_interface_read() {
+    // A repeat is offered once, and the IPv6 entry is not offered on the
+    // IPv4 socket `complete` binds (0.0.0.0:40000).
+    let mut h = Harness::new(sharing(&["192.168.4.82", "192.168.4.82", "fd00::5"]));
+    let (_, offer) = initiate(&mut h, NODE_B_SECRET, &npub(NODE_B_SECRET), 1);
+    let got: Vec<(String, String, u16)> = offer
+        .local_addresses
+        .iter()
+        .map(|a| (a.protocol.clone(), a.ip.clone(), a.port))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("udp".to_string(), "192.168.4.82".to_string(), 40_000)],
+        "only the configured address of the socket's family, once, on its port"
+    );
+}
+
+#[test]
+fn configured_local_candidate_ips_skip_the_interface_read_and_an_empty_list_reads_them() {
+    for (ips, reads) in [(&["192.168.4.82"][..], false), (&[][..], true)] {
+        let mut h = Harness::new(sharing(ips));
+        cache_nat_advert(&mut h, NODE_B_SECRET);
+        let actions = h.input(Input::Connect {
+            npub: npub(NODE_B_SECRET),
+            connect: ConnectId(1),
+        });
+        let inbox = fetches(&actions);
+        let actions = h.input(Input::FetchDone {
+            req: inbox[0].0,
+            outcome: Ok(Vec::new()),
+        });
+        let socket = binds(&actions)[0];
+        let actions = h.input(Input::SocketBound {
+            socket,
+            local: "0.0.0.0:40000".parse().unwrap(),
+        });
+        let read = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::ReadInterfaces {
+                    read: Read::Candidates { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(read, reads, "configured {ips:?}: {actions:?}");
+    }
+}
+
+#[test]
+fn configured_local_candidate_ips_are_not_offered_without_sharing() {
+    let mut p = sharing(&["192.168.4.82"]);
+    p.share_local_candidates = false;
+    let mut h = Harness::new(p);
+    let (_, offer) = initiate(&mut h, NODE_B_SECRET, &npub(NODE_B_SECRET), 1);
+    assert!(
+        offer.local_addresses.is_empty(),
+        "share_local_candidates=false still shares nothing: {:?}",
+        offer.local_addresses
+    );
+}
