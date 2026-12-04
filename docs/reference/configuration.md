@@ -209,6 +209,7 @@ Controls capacity for connections, peers, and links.
 | `node.limits.max_peers` | usize | `128` | Max authenticated peers |
 | `node.limits.max_links` | usize | `256` | Max active links |
 | `node.limits.max_pending_inbound` | usize | `1000` | Max pending inbound handshakes |
+| `node.limits.reserved_npubs` | list[string] | `[]` | Npubs (or hex keys) kept reachable however full the session table is, for a node that serves its owner's devices alongside strangers. A setup claiming a listed address gets no exemption, since it proves nothing: it meets `max_sessions`, the half-open share and the candidate places like any other. When one is refused, the node initiates its own session to the listed key, at most once per `node.rate_limit.handshake_resend_interval_ms`, and only those sessions may take the table past `max_sessions`, by at most the length of the list. A malformed entry is refused at start |
 
 ### Rate Limiting (`node.rate_limit.*`)
 

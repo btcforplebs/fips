@@ -101,6 +101,7 @@ mod send_report;
 mod session;
 mod session_admission;
 mod session_peer_coords;
+mod session_reserved;
 mod settle;
 mod short_plaintext;
 mod silent_backoff;

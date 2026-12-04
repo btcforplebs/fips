@@ -13,9 +13,13 @@
 //! fields through the `Node` accessors (`config()`, `identity()`,
 //! `startup_epoch()`, `is_leaf_only()`, `max_*()`, `uptime()`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use secp256k1::PublicKey;
+
 use crate::{Config, Identity};
+use fips_core::identity::{NodeAddr, PeerIdentity};
 
 /// Effectively-immutable `Node` state, shared via `Arc<NodeContext>`.
 #[derive(Clone)]
@@ -44,6 +48,12 @@ pub(crate) struct NodeContext {
 
     /// Maximum links (0 = unlimited).
     pub max_links: usize,
+
+    /// The keys of `node.limits.reserved_npubs` by address: this node
+    /// initiates to one when a setup claiming its address is refused.
+    /// Derived from `config` here, so a context rebuilt with a new `config`
+    /// gets the map that config lists.
+    pub reserved_session_keys: HashMap<NodeAddr, PublicKey>,
 }
 
 impl NodeContext {
@@ -59,6 +69,7 @@ impl NodeContext {
         max_peers: usize,
         max_links: usize,
     ) -> Self {
+        let reserved_session_keys = reserved_keys(&config.node.limits.reserved_npubs);
         Self {
             config,
             identity,
@@ -68,6 +79,20 @@ impl NodeContext {
             max_connections,
             max_peers,
             max_links,
+            reserved_session_keys,
         }
     }
+}
+
+/// The keys of the entries that parse, by node address; `Config::validate`
+/// rejects the ones that do not.
+fn reserved_keys(entries: &[String]) -> HashMap<NodeAddr, PublicKey> {
+    entries
+        .iter()
+        .filter_map(|entry| crate::config::reserved_npub_key(entry))
+        .map(|key| {
+            let peer = PeerIdentity::from_pubkey(key);
+            (*peer.node_addr(), peer.pubkey_full())
+        })
+        .collect()
 }

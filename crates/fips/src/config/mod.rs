@@ -50,6 +50,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(target_os = "linux")]
 pub use gateway::{GatewayConfig, GatewayDnsConfig, PortForward, Proto};
 pub use loadlog::LoadLog;
+pub(crate) use node::reserved_npub_key;
 pub use node::{
     BloomConfig, BuffersConfig, CacheConfig, ControlConfig, Grant, GrantConfig, LimitsConfig,
     LookupConfig, MmpConfig, NativeApiConfig, NetmonConfig, NodeConfig, NostrRendezvousConfig,
@@ -2278,7 +2279,21 @@ impl Config {
         self.validate_ble_peer_addresses(cfg!(all(target_os = "macos", not(test))))?;
         self.validate_rendezvous()?;
         self.validate_tor_auth()?;
+        self.validate_reserved_npubs()?;
         self.validate_paths()
+    }
+
+    /// Refuse a `node.limits.reserved_npubs` entry that is not an npub or hex
+    /// key: a typo would leave the owner's device unreserved with no error.
+    fn validate_reserved_npubs(&self) -> Result<(), ConfigError> {
+        for entry in &self.node.limits.reserved_npubs {
+            if node::reserved_npub_key(entry).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "`node.limits.reserved_npubs` entry `{entry}` is not an npub or hex public key."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse `node.path` settings the path machine cannot run with: a
@@ -4894,6 +4909,24 @@ node:
             empty.node.rendezvous.nostr.local_candidate_ips.is_empty(),
             "default is empty"
         );
+    }
+
+    /// NV patch F: a malformed `reserved_npubs` entry is refused, an npub or
+    /// hex key is taken, and the node reserves exactly the keys listed.
+    #[test]
+    fn test_validate_reserved_npubs() {
+        let id = crate::Identity::generate();
+        let mut config = Config::default();
+        config.node.limits.reserved_npubs = vec!["npub1typo".to_string()];
+        let err = config.validate().expect_err("validation should fail");
+        assert!(err.to_string().contains("reserved_npubs"), "got: {err}");
+
+        let hex = hex::encode(id.pubkey().serialize());
+        config.node.limits.reserved_npubs = vec![id.npub(), hex];
+        config.validate().expect("an npub and a hex key are valid");
+        let node = crate::Node::new(config).expect("node builds");
+        assert!(node.is_reserved_session_addr(id.node_addr()));
+        assert!(!node.is_reserved_session_addr(crate::Identity::generate().node_addr()));
     }
 
     #[test]

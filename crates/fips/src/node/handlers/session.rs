@@ -954,7 +954,12 @@ impl Node {
         // in `queue_pending_packet`. Refuse rather than evict: msg1 is
         // unauthenticated here, so evicting would hand a stranger a teardown
         // primitive it does not have.
-        if !self.admit_new_session(src_addr) {
+        //
+        // A `node.limits.reserved_npubs` address gets no exemption here, since
+        // the setup proves nothing about it; a refusal of one is answered by
+        // this node's own initiation instead.
+        if !self.admit_new_entry(src_addr) {
+            self.initiate_for_refused_reserved_setup(src_addr).await;
             return;
         }
 
@@ -1007,6 +1012,7 @@ impl Node {
             && entry.grows(now, &setup.handshake_payload, *link_peer)
             && !self.admit_half_open_candidate(src_addr)
         {
+            self.initiate_for_refused_reserved_setup(src_addr).await;
             return;
         }
         let entry = self.sessions.get_mut(src_addr).unwrap();
@@ -1022,6 +1028,12 @@ impl Node {
         let refused = out
             .iter()
             .any(|o| matches!(o, Output::Reject(Reason::TieBreakKept)));
+        // Every candidate place was taken by setups too young to evict, as a
+        // forger refreshing them keeps them.
+        let candidates_full = !established
+            && out
+                .iter()
+                .any(|o| matches!(o, Output::Reject(Reason::CandidatesFull)));
         if established {
             if armed {
                 self.stats_mut().session.rekey_armed += 1;
@@ -1053,6 +1065,9 @@ impl Node {
         }
         self.run_session_outputs_answering(src_addr, out, !established, Some(&setup.src_coords))
             .await;
+        if candidates_full {
+            self.initiate_for_refused_reserved_setup(src_addr).await;
+        }
     }
 
     /// Open a session for the first setup naming `src_addr`, which arrived
@@ -2306,14 +2321,28 @@ impl Node {
 
     // === Session Initiation (Send Path) ===
 
-    /// Whether a session for `addr` may be created, given the table cap.
+    /// Whether this node may create a session for `addr` by initiating it,
+    /// given the table cap.
+    ///
+    /// As [`Self::admit_new_entry`], except that a `node.limits.reserved_npubs`
+    /// address is always admitted: this node's own initiation names the key
+    /// it expects, so only that key's holder can complete it.
+    pub(in crate::node) fn admit_new_session(&mut self, addr: &NodeAddr) -> bool {
+        self.is_reserved_session_addr(addr) || self.admit_new_entry(addr)
+    }
+
+    /// Whether a session entry for `addr` may be created, given the table cap.
     ///
     /// Returns true when an entry already exists, since admitting it cannot
     /// grow the table; a candidate joining that entry is checked against the
     /// half-open share by the setup handler, through
     /// `admit_half_open_candidate`. Counts its own refusals, so the two
     /// reasons are distinguishable without turning on debug logging.
-    pub(in crate::node) fn admit_new_session(&mut self, addr: &NodeAddr) -> bool {
+    ///
+    /// The setup handler calls this directly: a SessionSetup proves nothing
+    /// about the address it claims, so a reserved address gets no exemption
+    /// there (see [`Self::initiate_for_refused_reserved_setup`]).
+    pub(in crate::node) fn admit_new_entry(&mut self, addr: &NodeAddr) -> bool {
         let max_sessions = self.config().node.limits.max_sessions;
         if max_sessions == 0 || self.sessions.contains_key(addr) {
             return true;
@@ -2334,6 +2363,55 @@ impl Node {
         // A new entry opens with one candidate, which counts toward the
         // half-open share.
         self.admit_half_open_candidate(addr)
+    }
+
+    /// After refusing a SessionSetup that claims a `node.limits.reserved_npubs`
+    /// address, initiate this node's own session to that key.
+    ///
+    /// The setup may be forged, since owner npubs are public, and the
+    /// refusal may be one a forger caused: by filling the table or the
+    /// half-open share, or by keeping the address's candidate places full of
+    /// setups too young to evict. Admitting the setup anyway would hand a
+    /// forger guaranteed admission on the owner's address. Initiating
+    /// instead answers the owner, whose node completes it, and gives a
+    /// forger nothing: no candidate, no ack, and a handshake it cannot
+    /// finish.
+    ///
+    /// The cap refusal comes before the setup rate limiter and before any
+    /// crypto, so one captured setup replayed costs its sender nothing. An
+    /// initiation is a Noise msg1 and, with no route, a discovery pass, and
+    /// a failed send registers no attempt. So this initiates at most once per
+    /// `handshake_resend_interval_ms` per address, whatever the entry's
+    /// state; a refused setup inside that window costs a map lookup.
+    pub(in crate::node) async fn initiate_for_refused_reserved_setup(
+        &mut self,
+        src_addr: &NodeAddr,
+    ) {
+        let Some(key) = self.reserved_session_key(src_addr) else {
+            return;
+        };
+        if self
+            .sessions
+            .get(src_addr)
+            .is_some_and(|e| e.is_established() || e.is_initiating())
+        {
+            return;
+        }
+        let now_ms = crate::time::mono_ms();
+        let interval_ms = self.config().node.rate_limit.handshake_resend_interval_ms;
+        if self
+            .reserved_initiated_ms
+            .get(src_addr)
+            .is_some_and(|&last| now_ms.saturating_sub(last) < interval_ms)
+        {
+            return;
+        }
+        self.reserved_initiated_ms.insert(*src_addr, now_ms);
+        debug!(
+            src = %self.peer_display_name(src_addr),
+            "Refused a setup claiming a reserved npub, initiating to it ourselves"
+        );
+        self.initiate_behind_candidates(*src_addr, key).await;
     }
 
     /// Whether one more candidate fits the half-open share of the session

@@ -691,6 +691,10 @@ pub struct Node {
     /// backstop. Monotonic, so a clock step neither underflows the age nor
     /// releases every held destination at once.
     pending_tun_since: HashMap<NodeAddr, handlers::session::HeldStamp>,
+    /// When this node last initiated to each `node.limits.reserved_npubs`
+    /// address after refusing a setup claiming it (monotonic ms). Holds at
+    /// most one entry per listed npub.
+    reserved_initiated_ms: HashMap<NodeAddr, u64>,
     /// Whether routing information may still be arriving, which keeps
     /// packets to destinations no filter reaches held rather than answered.
     routing_hold: handlers::session::RoutingHold,
@@ -1160,6 +1164,7 @@ impl Node {
             identity_cache: identities::IdentityCache::new(),
             pending_tun_packets: HashMap::new(),
             pending_tun_since: HashMap::new(),
+            reserved_initiated_ms: HashMap::new(),
             routing_hold: handlers::session::RoutingHold::default(),
             pending_tun_bound_log: BoundLog::default(),
             unsent: Arc::default(),
@@ -2978,6 +2983,16 @@ impl Node {
     /// Maximum links; 0 = unlimited.
     pub fn max_links(&self) -> usize {
         self.context.max_links
+    }
+
+    /// Whether `addr` is one of `node.limits.reserved_npubs`.
+    pub fn is_reserved_session_addr(&self, addr: &NodeAddr) -> bool {
+        self.context.reserved_session_keys.contains_key(addr)
+    }
+
+    /// The key `node.limits.reserved_npubs` lists for `addr`, if any.
+    pub(crate) fn reserved_session_key(&self, addr: &NodeAddr) -> Option<secp256k1::PublicKey> {
+        self.context.reserved_session_keys.get(addr).copied()
     }
 
     /// Returns false when we are at or above the configured `max_peers`
