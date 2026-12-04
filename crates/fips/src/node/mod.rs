@@ -1092,6 +1092,7 @@ impl Node {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut tree_state = TreeState::new(node_addr, tree_now_secs);
+        tree_state.set_self_is_leaf(is_leaf_only);
         tree_state.set_parent_hysteresis(config.node.tree.parent_hysteresis);
         tree_state.set_hold_down(config.node.tree.hold_down_secs);
         tree_state.set_flap_dampening(
@@ -1267,6 +1268,7 @@ impl Node {
         let mut node = Self::new(config)?;
         node.bloom_state = BloomState::leaf_only(*node.node_addr());
         node.replace_context(|ctx| ctx.is_leaf_only = true);
+        node.tree_state.set_self_is_leaf(true);
         Ok(node)
     }
 
@@ -4217,6 +4219,21 @@ impl Node {
         is_tree_peer_of(&self.tree_state, self.node_addr(), peer_addr)
     }
 
+    /// Whether this node may send its TreeAnnounce to `peer_addr` (NV patch A).
+    ///
+    /// Always true for a normal node. A leaf-only node announces only to its
+    /// own parent: a peer that never receives our TreeAnnounce has no
+    /// ancestry for us, so it cannot pick us as its parent and its greedy
+    /// tree routing never selects us as a next hop. The parent still learns
+    /// we are its child and routes our own traffic down to us. A leaf that is
+    /// its own root announces to nobody and stays reachable by direct peers.
+    pub(crate) fn may_send_tree_announce(&self, peer_addr: &NodeAddr) -> bool {
+        if !self.is_leaf_only() {
+            return true;
+        }
+        !self.tree_state.is_root() && self.tree_state.my_declaration().parent_id() == peer_addr
+    }
+
     /// The peer's place in the spanning tree: our parent, our child (its
     /// declaration names us as parent), or neither.
     pub(crate) fn tree_role(&self, peer_addr: &NodeAddr) -> diag::TreeRole {
@@ -4430,8 +4447,8 @@ impl Node {
     /// sandbox, an iOS packet tunnel). The returned handle answers the same
     /// requests the socket does, the same way: read-only `show_*` queries from
     /// the tick-published snapshots, everything else (`connect`, `add_peer`,
-    /// `cache_identity`, ...) on the
-    /// rx loop. Call before [`Self::run_rx_loop`], which serves it.
+    /// `cache_identity`, ...) on the rx loop. Call before
+    /// [`Self::run_rx_loop`], which serves it.
     pub fn enable_embedded_control(&mut self) -> crate::control::EmbeddedControl {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         self.embedded_control = Some((tx.clone(), rx));
