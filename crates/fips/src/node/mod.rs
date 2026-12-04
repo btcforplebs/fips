@@ -639,6 +639,10 @@ pub struct Node {
         tokio::sync::mpsc::Sender<crate::control::ControlMessage>,
         tokio::sync::mpsc::Receiver<crate::control::ControlMessage>,
     )>,
+    /// Peers added by `add_peer`, least recently used first, each with when
+    /// it was last dialed (ms). Capped at `MAX_RUNTIME_PEERS`; start-time
+    /// peers are never on it.
+    runtime_peers: std::collections::VecDeque<(NodeAddr, u64)>,
 
     // === Interface Presence Channel ===
     /// Sender half of the interface-presence channel, cloned into every
@@ -1153,6 +1157,7 @@ impl Node {
             child_exit_tx: None,
             child_exit_rx: None,
             embedded_control: None,
+            runtime_peers: std::collections::VecDeque::new(),
             transport_presence_tx: None,
             transport_presence_rx: None,
             handshakes: settle::HandshakeMap::default(),
@@ -4424,7 +4429,8 @@ impl Node {
     /// node in its own process and cannot bind the control socket (an app
     /// sandbox, an iOS packet tunnel). The returned handle answers the same
     /// requests the socket does, the same way: read-only `show_*` queries from
-    /// the tick-published snapshots, everything else (`connect`, ...) on the
+    /// the tick-published snapshots, everything else (`connect`, `add_peer`,
+    /// `cache_identity`, ...) on the
     /// rx loop. Call before [`Self::run_rx_loop`], which serves it.
     pub fn enable_embedded_control(&mut self) -> crate::control::EmbeddedControl {
         let (tx, rx) = tokio::sync::mpsc::channel(32);

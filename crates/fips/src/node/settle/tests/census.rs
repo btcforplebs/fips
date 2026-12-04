@@ -66,6 +66,10 @@ const NODE: &[(&str, Held)] = &[
     ("child_exit_tx", Exempt(CHANNEL)),
     ("child_exit_rx", Exempt(CHANNEL)),
     ("embedded_control", Exempt(CHANNEL)),
+    (
+        "runtime_peers",
+        Exempt("the add_peer list of configured peers, which a peering change keeps"),
+    ),
     ("transport_presence_tx", Exempt(CHANNEL)),
     ("transport_presence_rx", Exempt(CHANNEL)),
     ("handshakes", Table),
