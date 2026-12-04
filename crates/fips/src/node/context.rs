@@ -19,11 +19,14 @@
 //! frame. [`NodeContext::new`] builds it, and `replace_context` rebuilds it
 //! after every change, so it always names the identity and epoch beside it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use fips_core::proto::rekey::NodeKeys;
+use secp256k1::PublicKey;
 
 use crate::{Config, Identity};
+use fips_core::identity::{NodeAddr, PeerIdentity};
 
 /// Effectively-immutable `Node` state, shared via `Arc<NodeContext>`.
 #[derive(Clone)]
@@ -57,6 +60,11 @@ pub(crate) struct NodeContext {
     /// them: derived from `identity` and `startup_epoch` by
     /// [`NodeContext::rekeyed`], never set on its own.
     pub keys: Arc<NodeKeys>,
+    /// The keys of `node.limits.reserved_npubs` by address: this node
+    /// initiates to one when a setup claiming its address is refused.
+    /// Derived from `config` here, so a context rebuilt with a new `config`
+    /// gets the map that config lists.
+    pub reserved_session_keys: HashMap<NodeAddr, PublicKey>,
 }
 
 impl NodeContext {
@@ -73,6 +81,7 @@ impl NodeContext {
         max_links: usize,
     ) -> Self {
         let keys = Arc::new(NodeKeys::new(identity.keypair(), startup_epoch));
+        let reserved_session_keys = reserved_keys(&config.node.limits.reserved_npubs);
         Self {
             config,
             identity,
@@ -83,6 +92,7 @@ impl NodeContext {
             max_peers,
             max_links,
             keys,
+            reserved_session_keys,
         }
     }
 
@@ -91,4 +101,17 @@ impl NodeContext {
     pub fn rekeyed(&mut self) {
         self.keys = Arc::new(NodeKeys::new(self.identity.keypair(), self.startup_epoch));
     }
+}
+
+/// The keys of the entries that parse, by node address; `Config::validate`
+/// rejects the ones that do not.
+fn reserved_keys(entries: &[String]) -> HashMap<NodeAddr, PublicKey> {
+    entries
+        .iter()
+        .filter_map(|entry| crate::config::reserved_npub_key(entry))
+        .map(|key| {
+            let peer = PeerIdentity::from_pubkey(key);
+            (*peer.node_addr(), peer.pubkey_full())
+        })
+        .collect()
 }

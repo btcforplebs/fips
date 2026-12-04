@@ -78,6 +78,7 @@ const NODE: &[(&str, Held)] = &[
     ("identity_cache", Facets(&[Facet::Identity])),
     ("pending_tun_packets", Exempt(HELD)),
     ("pending_tun_since", Exempt(HELD)),
+    ("reserved_initiated_ms", Exempt(BUDGET)),
     ("routing_hold", Exempt(NODE_WIDE)),
     ("pending_tun_bound_log", Exempt(LATCH)),
     // Each record names its epoch, and one whose epoch is gone is dropped

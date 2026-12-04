@@ -515,7 +515,7 @@ async fn test_session_ack_for_unknown_session() {
 // ============================================================================
 
 /// Drain packets until quiescent (2 consecutive idle rounds).
-async fn drain_to_quiescence(nodes: &mut [TestNode]) {
+pub(super) async fn drain_to_quiescence(nodes: &mut [TestNode]) {
     let mut idle_rounds = 0;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6231,7 +6231,7 @@ async fn a_session_setup_that_never_completes_fails_at_the_bound() {
 
 /// Forge a SessionSetup carrying an unrelated ephemeral but claiming
 /// `nodes[0]`'s coordinates, as an attacker able to reach `nodes[1]` would.
-fn forge_setup_from_stranger(nodes: &[TestNode]) -> Vec<u8> {
+pub(super) fn forge_setup_from_stranger(nodes: &[TestNode]) -> Vec<u8> {
     use crate::noise::HandshakeState;
     use crate::proto::fsp::SessionSetup;
 
@@ -10386,7 +10386,7 @@ mod dead_encrypt_worker {
 
 /// A SessionSetup addressed to `victim` from an unrelated identity, carrying
 /// `claimed`'s coordinates so the ack has a route toward the address it names.
-fn forge_setup_naming(claimed: &TestNode, victim: &TestNode) -> Vec<u8> {
+pub(super) fn forge_setup_naming(claimed: &TestNode, victim: &TestNode) -> Vec<u8> {
     use crate::noise::HandshakeState;
     use crate::proto::fsp::SessionSetup;
 
@@ -10409,7 +10409,11 @@ fn forge_setup_naming(claimed: &TestNode, victim: &TestNode) -> Vec<u8> {
 /// Deliver a forged setup naming `nodes[claimed]` to `nodes[victim]`, over
 /// the link from the claimed node (the forger's datagram reaches the victim
 /// through its neighbour).
-async fn deliver_forged_setup_naming(nodes: &mut [TestNode], claimed: usize, victim: usize) {
+pub(super) async fn deliver_forged_setup_naming(
+    nodes: &mut [TestNode],
+    claimed: usize,
+    victim: usize,
+) {
     let claimed_addr = *nodes[claimed].node.node_addr();
     let forged = forge_setup_naming(&nodes[claimed], &nodes[victim]);
     nodes[victim]
@@ -10665,7 +10669,7 @@ fn by_address(nodes: &[TestNode]) -> (usize, usize) {
 }
 
 /// How many candidates `nodes[i]`'s session for `addr` holds.
-fn candidates_at(nodes: &[TestNode], i: usize, addr: &NodeAddr) -> usize {
+pub(super) fn candidates_at(nodes: &[TestNode], i: usize, addr: &NodeAddr) -> usize {
     nodes[i]
         .node
         .get_session(addr)
@@ -10673,7 +10677,7 @@ fn candidates_at(nodes: &[TestNode], i: usize, addr: &NodeAddr) -> usize {
 }
 
 /// Discard everything queued at `nodes[i]`, standing for packets lost.
-fn lose_queued(nodes: &mut [TestNode], i: usize) -> usize {
+pub(super) fn lose_queued(nodes: &mut [TestNode], i: usize) -> usize {
     std::iter::from_fn(|| nodes[i].packet_rx.try_recv().ok()).count()
 }
 
