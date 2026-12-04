@@ -1643,15 +1643,37 @@ impl ActivePeer {
     /// Update peer's inbound filter.
     pub fn update_filter(&mut self, filter: BloomFilter, sequence: u64, current_time_ms: u64) {
         self.data.inbound_filter = Some(filter);
+        self.data.refused_filter = None;
         self.data.filter_sequence = sequence;
         self.data.filter_received_at = current_time_ms;
         self.data.last_seen = current_time_ms;
+    }
+
+    /// Record their latest FilterAnnounce, refused at the inbound FPR cap
+    /// (NV patch H). The prior filter is kept for routing (antipoison); the
+    /// refused one is held only to say which targets the stale view may be
+    /// missing.
+    pub fn mark_filter_refused(&mut self, filter: BloomFilter) {
+        self.data.refused_filter = Some(filter);
+    }
+
+    /// True when a miss against our view of them is not evidence that they
+    /// cannot reach `target` (NV patch H). With a refused filter held, only
+    /// when that filter claims the target: no false negatives, and the share
+    /// of misses it draws is at most its own FPR. Otherwise, only when no
+    /// filter has been accepted yet.
+    pub fn may_reach_beyond_view(&self, target: &NodeAddr) -> bool {
+        match &self.data.refused_filter {
+            Some(refused) => refused.contains(target),
+            None => self.data.inbound_filter.is_none(),
+        }
     }
 
     /// Clear peer's inbound filter.
     #[cfg(test)]
     pub(crate) fn clear_filter(&mut self) {
         self.data.inbound_filter = None;
+        self.data.refused_filter = None;
         self.data.filter_sequence = 0;
         self.data.filter_received_at = 0;
     }

@@ -309,7 +309,8 @@ fn dirtied(at: At, is_initiator: bool) -> PeerData {
         tree_announce_min_interval_ms: 750,
         last_tree_announce_sent_ms: Some(30_000),
         pending_tree_announce: true,
-        inbound_filter: Some(filter),
+        inbound_filter: Some(filter.clone()),
+        refused_filter: Some(filter),
         filter_sequence: 6,
         filter_received_at: 31_000,
         authenticated_at: 2_000,
@@ -360,6 +361,7 @@ fn rows(data: &PeerData) -> Vec<(DataRow, String)> {
         last_tree_announce_sent_ms,
         pending_tree_announce,
         inbound_filter,
+        refused_filter,
         filter_sequence,
         filter_received_at,
         authenticated_at,
@@ -386,7 +388,9 @@ fn rows(data: &PeerData) -> Vec<(DataRow, String)> {
     vec![
         (
             DataRow::PeerFilter,
-            format!("{inbound_filter:?} {filter:?} {filter_sequence} {filter_received_at}"),
+            format!(
+                "{inbound_filter:?} {refused_filter:?} {filter:?} {filter_sequence} {filter_received_at}"
+            ),
         ),
         (
             DataRow::TreePosition,
@@ -475,6 +479,7 @@ fn expected(mut data: PeerData, t: &Transition) -> PeerData {
             }
             (DataRow::PeerFilter, DataCell::Clear) => {
                 data.inbound_filter = None;
+                data.refused_filter = None;
                 data.filter_sequence = 0;
                 data.filter_received_at = 0;
             }
@@ -926,8 +931,8 @@ fn destructure_scans(source: &str) {
     let fields = declared_fields(source);
     assert_eq!(
         fields.len(),
-        25,
-        "precondition: the scan reads the record's 25 fields"
+        26,
+        "precondition: the scan reads the record's 26 fields"
     );
     assert_eq!(
         destructure_faults(source),

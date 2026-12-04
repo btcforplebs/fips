@@ -303,3 +303,91 @@ async fn a_truncated_v1_filter_announce_still_counts_as_decode_error() {
     let bloom = &node.metrics().bloom;
     assert_eq!((bloom.decode_error.get(), bloom.non_v1.get()), (1, 0));
 }
+
+/// NV patch H. A filter whose leading bytes are all ones, with the smallest such prefix
+/// whose FPR lands in `(lo, hi]`.
+fn filter_with_fpr_in(lo: f64, hi: f64) -> BloomFilter {
+    let len = DEFAULT_FILTER_SIZE_BITS / 8;
+    for ones in 1..=len {
+        let mut bytes = vec![0u8; len];
+        bytes[..ones].fill(0xFF);
+        let filter = BloomFilter::from_bytes(bytes, DEFAULT_HASH_COUNT).unwrap();
+        let fpr = filter.fpr();
+        if fpr > lo && fpr <= hi {
+            return filter;
+        }
+    }
+    panic!("no prefix filter with fpr in ({lo}, {hi}]");
+}
+
+/// Share of `n` distinct targets the peer's view sends to the parent fallback.
+fn fallback_draw(node: &Node, peer_addr: &NodeAddr, n: u32) -> f64 {
+    let peer = node.get_peer(peer_addr).unwrap();
+    let hits = (0..n)
+        .filter(|i| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            bytes[15] = 0xA5;
+            peer.may_reach_beyond_view(&NodeAddr::from_bytes(bytes))
+        })
+        .count();
+    hits as f64 / n as f64
+}
+
+#[tokio::test]
+async fn a_refused_announce_draws_at_most_its_own_fpr_and_a_saturated_one_draws_nothing() {
+    let mut node = make_node();
+    let peer_addr = inject_peer(&mut node);
+    let cap = node.config().node.bloom.max_inbound_fpr;
+    let factor = crate::node::bloom::REFUSED_FILTER_FALLBACK_FACTOR;
+    const N: u32 = 4000;
+
+    let mut clean = BloomFilter::new();
+    clean.insert(&NodeAddr::from_bytes([7u8; 16]));
+    node.handle_filter_announce(&peer_addr, &encode_payload(&FilterAnnounce::new(clean, 1)))
+        .await;
+    assert_eq!(fallback_draw(&node, &peer_addr, N), 0.0, "current filter");
+
+    // All-ones: refused, and it must not open the ask-the-parent fallback.
+    let all_ones = BloomFilter::from_bytes(
+        vec![0xFFu8; DEFAULT_FILTER_SIZE_BITS / 8],
+        DEFAULT_HASH_COUNT,
+    )
+    .unwrap();
+    node.handle_filter_announce(
+        &peer_addr,
+        &encode_payload(&FilterAnnounce::new(all_ones, 2)),
+    )
+    .await;
+    assert_eq!(
+        node.get_peer(&peer_addr).unwrap().filter_sequence(),
+        1,
+        "all-ones refused"
+    );
+    assert_eq!(
+        fallback_draw(&node, &peer_addr, N),
+        0.0,
+        "a saturated filter must not open the fallback"
+    );
+
+    // The worst near-cap announce a parent can send without falling out of
+    // the band: it draws about its own FPR, never every miss.
+    let near = filter_with_fpr_in(cap * factor * 0.9, cap * factor);
+    let near_fpr = near.fpr();
+    node.handle_filter_announce(&peer_addr, &encode_payload(&FilterAnnounce::new(near, 3)))
+        .await;
+    assert_eq!(
+        node.get_peer(&peer_addr).unwrap().filter_sequence(),
+        1,
+        "near-cap refused too"
+    );
+    let draw = fallback_draw(&node, &peer_addr, N);
+    assert!(
+        draw > 0.0,
+        "a near-cap refusal opens the fallback for what it claims"
+    );
+    assert!(
+        draw <= near_fpr + 0.05,
+        "draw {draw:.3} must be bounded by the refused filter's fpr {near_fpr:.3}"
+    );
+}

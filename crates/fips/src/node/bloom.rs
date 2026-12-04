@@ -56,6 +56,13 @@ pub(super) fn link_epoch(session: &NoiseSession) -> u64 {
     u64::from_le_bytes(epoch)
 }
 
+/// A FilterAnnounce refused at the inbound FPR cap marks the peer's view
+/// incomplete (so a lookup may ask the tree parent, NV patch H) only while
+/// its FPR is at most this many times the cap. Bounds what a parent can draw
+/// by saturating its filter to the share an honest near-cap filter would
+/// draw anyway.
+pub(crate) const REFUSED_FILTER_FALLBACK_FACTOR: f64 = 2.0;
+
 impl Node {
     /// The sequence a peer with no sequence entry starts from: the origin's
     /// offset plus 256 per microsecond since the origin.
@@ -336,6 +343,16 @@ impl Node {
                 cap = format_args!("{:.4}", max_fpr),
                 "FilterAnnounce above FPR cap — rejected"
             );
+            // NV patch H. Only a near-cap refusal says the kept view is stale
+            // (an honest parent whose reach outgrew the filter). A far-over-cap
+            // one, up to all-ones, is the poisoning shape: it must not open the
+            // ask-the-parent fallback, or a parent could draw every lookup by
+            // announcing a saturated filter.
+            if fpr <= max_fpr * REFUSED_FILTER_FALLBACK_FACTOR
+                && let Some(peer) = self.peers.get_mut(from)
+            {
+                peer.mark_filter_refused(announce.filter);
+            }
             return;
         }
 
