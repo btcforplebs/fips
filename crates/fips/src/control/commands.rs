@@ -1,6 +1,7 @@
 //! Mutating control socket commands.
 //!
-//! Commands that modify node state (connect, disconnect, the path pin) are
+//! Commands that modify node state (connect, disconnect, add_peer,
+//! cache_identity, the path pin) are
 //! handled here, separate from read-only queries in `queries.rs`, along with
 //! `path_show`, a read that needs the path machines at the instant of the
 //! request, which the published snapshot does not carry.
@@ -15,6 +16,8 @@ pub async fn dispatch(node: &mut Node, command: &str, params: Option<&Value>) ->
     match command {
         "connect" => connect(node, params).await,
         "disconnect" => disconnect(node, params).await,
+        "add_peer" => add_peer(node, params).await,
+        "cache_identity" => cache_identity(node, params),
         "probe_start" => probe_start(node, params).await,
         "probe_poll" => probe_poll(node, params),
         "probe_cancel" => probe_cancel(node, params).await,
@@ -73,6 +76,50 @@ async fn disconnect(node: &mut Node, params: Option<&Value>) -> Response {
         Ok(data) => Response::ok(data),
         Err(msg) => Response::error(msg),
     }
+}
+
+/// Add a peer reached through its Nostr advert, keeping the rest of the
+/// runtime peer list. Adding a peer already in the list changes nothing,
+/// except that an unconnected runtime peer may be redialed (see
+/// `Node::api_add_nostr_peer`).
+///
+/// Params: `{"npub": "npub1..."}`
+async fn add_peer(node: &mut Node, params: Option<&Value>) -> Response {
+    let Some(npub) = params.and_then(|p| p.get("npub")).and_then(|v| v.as_str()) else {
+        return Response::error("missing 'npub' parameter");
+    };
+    debug!(npub = %npub, "API add_peer requested");
+    match node.api_add_nostr_peer(npub).await {
+        Ok(data) => Response::ok(data),
+        Err(msg) => Response::error(msg),
+    }
+}
+
+/// Put a node's public key in the identity cache, and do nothing else: no
+/// peer entry, no dial, no traversal offer, no lookup, no session.
+///
+/// A mesh address is a hash prefix of the key, so FIPS cannot route to an
+/// address whose key it has never seen: a TUN packet to it is ICMPv6
+/// no-route, and a lookup answer for it cannot be verified. An embedder that
+/// opens a session to an npub over the tree (without dialing it, so the far
+/// end never learns this node's transport address) seeds the key here
+/// first, as the native API does for a flow.
+///
+/// Params: `{"npub": "npub1..."}`
+fn cache_identity(node: &mut Node, params: Option<&Value>) -> Response {
+    let Some(npub) = params.and_then(|p| p.get("npub")).and_then(|v| v.as_str()) else {
+        return Response::error("missing 'npub' parameter");
+    };
+    let identity = match fips_core::identity::PeerIdentity::from_npub(npub) {
+        Ok(id) => id,
+        Err(e) => return Response::error(format!("invalid peer npub: {e}")),
+    };
+    if identity.node_addr() == node.node_addr() {
+        return Response::error("cannot cache this node's own identity");
+    }
+    node.register_identity(*identity.node_addr(), identity.pubkey_full());
+    debug!(npub = %npub, "API cached identity");
+    Response::ok(serde_json::json!({ "node_addr": identity.node_addr().to_string() }))
 }
 
 /// Start a diagnostic probe. Returns as soon as the job is admitted; the
@@ -202,6 +249,62 @@ mod tests {
 
     /// A known-good npub that is not this node's own.
     const OTHER_NPUB: &str = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
+
+    /// NV patch B: `cache_identity` seeds the cache, adds no peer and dials
+    /// nothing; many in a row all land.
+    #[tokio::test]
+    async fn cache_identity_seeds_the_cache_and_nothing_else() {
+        let mut node = test_node();
+        let id = fips_core::identity::PeerIdentity::from_npub(OTHER_NPUB).unwrap();
+        assert!(
+            !node.has_cached_identity(id.node_addr()),
+            "control: not cached before"
+        );
+        let peers_before = node.peer_count();
+        let resp = dispatch(
+            &mut node,
+            "cache_identity",
+            Some(&json!({"npub": OTHER_NPUB})),
+        )
+        .await;
+        assert_eq!(resp.status, "ok", "{:?}", resp.message);
+        assert!(node.has_cached_identity(id.node_addr()));
+        assert_eq!(node.peer_count(), peers_before);
+        assert!(node.config().peers().is_empty(), "no peer entry");
+        let mut seeded = vec![*id.node_addr()];
+        for _ in 0..16 {
+            let other = crate::Identity::generate();
+            let resp = dispatch(
+                &mut node,
+                "cache_identity",
+                Some(&json!({"npub": other.npub()})),
+            )
+            .await;
+            assert_eq!(resp.status, "ok");
+            seeded.push(*other.node_addr());
+        }
+        for addr in &seeded {
+            assert!(node.has_cached_identity(addr), "{addr} was displaced");
+        }
+        assert_eq!(node.peer_count(), peers_before);
+    }
+
+    #[tokio::test]
+    async fn cache_identity_rejects_bad_input() {
+        let mut node = test_node();
+        let resp = dispatch(
+            &mut node,
+            "cache_identity",
+            Some(&json!({"npub": "npub1nonsense"})),
+        )
+        .await;
+        assert_eq!(resp.status, "error");
+        let resp = dispatch(&mut node, "cache_identity", None).await;
+        assert_eq!(resp.status, "error");
+        let own = node.npub();
+        let resp = dispatch(&mut node, "cache_identity", Some(&json!({"npub": own}))).await;
+        assert_eq!(resp.status, "error");
+    }
 
     #[tokio::test]
     async fn probe_poll_unknown_id_errors() {

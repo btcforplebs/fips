@@ -34,6 +34,12 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// Most peers `add_peer` keeps at once.
+pub(crate) const MAX_RUNTIME_PEERS: usize = 32;
+
+/// How soon `add_peer` may dial an unconnected runtime peer again.
+pub(crate) const RUNTIME_REDIAL_MS: u64 = 30_000;
+
 const OPEN_DISCOVERY_RETRY_LIFETIME_MULTIPLIER: u64 = 2;
 /// Parallel dial attempts to one peer over its candidate paths. Applies to
 /// LAN candidates and to a configured peer's addresses, never to transport
@@ -122,6 +128,17 @@ impl Node {
         &mut self,
         new_peers: Vec<PeerConfig>,
     ) -> Result<crate::node::UpdatePeersOutcome, NodeError> {
+        self.update_peers_with(new_peers, true).await
+    }
+
+    /// [`Self::update_peers`], with the refresh of kept peers optional.
+    /// `add_peer` turns it off: it changes one peer, and refreshing would
+    /// re-dial every unconnected auto-connect peer on each add.
+    pub(crate) async fn update_peers_with(
+        &mut self,
+        new_peers: Vec<PeerConfig>,
+        refresh_kept: bool,
+    ) -> Result<crate::node::UpdatePeersOutcome, NodeError> {
         let mut new_by_addr: HashMap<NodeAddr, PeerConfig> =
             HashMap::with_capacity(new_peers.len());
         for mut peer in new_peers {
@@ -206,7 +223,9 @@ impl Node {
                 outcome.unchanged += 1;
             }
 
-            if new_peer.is_auto_connect() && (!new_peer.addresses.is_empty() || new_peer.via_nostr)
+            if refresh_kept
+                && new_peer.is_auto_connect()
+                && (!new_peer.addresses.is_empty() || new_peer.via_nostr)
             {
                 refresh_configs.push(new_peer.clone());
             }
@@ -3671,6 +3690,79 @@ impl Node {
     }
 
     // === Control API methods ===
+
+    /// Append `npub` to the runtime peer list as an auto-connect peer whose
+    /// endpoints come from its Nostr advert, so an embedder can reach a node
+    /// it did not start with. A start-time peer is left as it is.
+    ///
+    /// Added peers have `auto_reconnect: false`, so the retry loop gives one
+    /// up after `max_retries` failed dials and does not redial it after its
+    /// link dies. Adding one again redials it if it is not connected and was
+    /// last dialed more than [`RUNTIME_REDIAL_MS`] ago, so an app that keeps
+    /// reading a vault keeps it reachable without a dial per request. At most
+    /// [`MAX_RUNTIME_PEERS`] are kept: adding one more drops the least
+    /// recently used, never a start-time peer.
+    pub(crate) async fn api_add_nostr_peer(
+        &mut self,
+        npub: &str,
+    ) -> Result<serde_json::Value, String> {
+        let identity = PeerIdentity::from_npub(npub).map_err(|e| format!("invalid npub: {e}"))?;
+        let addr = *identity.node_addr();
+        if addr == *self.identity().node_addr() {
+            return Err("cannot add self as a peer".into());
+        }
+        let now_ms = Self::now_ms();
+        let is = |p: &PeerConfig, a: NodeAddr| {
+            PeerIdentity::from_npub(&p.npub).is_ok_and(|id| *id.node_addr() == a)
+        };
+        let mut peers = self.config().peers().to_vec();
+        if let Some(pos) = self.runtime_peers.iter().position(|(a, _)| *a == addr) {
+            // Most recently used goes last, so eviction takes the stalest.
+            let (_, last_dial_ms) = self
+                .runtime_peers
+                .remove(pos)
+                .expect("position is in range");
+            let redial = self.get_peer(&addr).is_none()
+                && now_ms.saturating_sub(last_dial_ms) >= RUNTIME_REDIAL_MS;
+            if redial && let Some(config) = peers.iter().find(|p| is(p, addr)) {
+                // Dial this one peer only; never a refresh of the whole list.
+                if let Err(err) = self.initiate_peer_connection(config).await {
+                    debug!(npub = %config.npub, error = %err, "Runtime peer redial did not start");
+                    self.note_handshake_timeout(addr, Self::peering_now());
+                }
+            }
+            let dialed_ms = if redial { now_ms } else { last_dial_ms };
+            self.runtime_peers.push_back((addr, dialed_ms));
+            return Ok(serde_json::json!({ "added": false, "redialed": redial }));
+        }
+        if peers.iter().any(|p| is(p, addr)) {
+            return Ok(serde_json::json!({ "added": false, "redialed": false }));
+        }
+        let mut evicted = 0;
+        while self.runtime_peers.len() >= MAX_RUNTIME_PEERS {
+            let Some((old, _)) = self.runtime_peers.pop_front() else {
+                break;
+            };
+            peers.retain(|p| !is(p, old));
+            evicted += 1;
+        }
+        peers.push(PeerConfig {
+            npub: identity.npub(),
+            alias: None,
+            // Reached by Nostr-signalled traversal: the `nat` pseudo-address
+            // asks for a bootstrap even before the advert is cached.
+            addresses: vec![PeerAddress::new("udp", "nat")],
+            connect_policy: ConnectPolicy::AutoConnect,
+            auto_reconnect: false,
+            via_nostr: true,
+        });
+        let outcome = self
+            .update_peers_with(peers, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.runtime_peers.push_back((addr, now_ms));
+        Ok(serde_json::json!({ "added": outcome.added == 1, "evicted": evicted }))
+    }
 
     /// Connect to a peer via the control API.
     ///
