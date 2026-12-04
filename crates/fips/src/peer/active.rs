@@ -1657,11 +1657,25 @@ impl ActivePeer {
         self.data.refused_filter = Some(filter);
     }
 
+    /// Record a FilterAnnounce refused far above the inbound FPR cap, up to
+    /// all-ones: the poisoning shape (NV patch H). It claims nothing, so a
+    /// parent that has never had a filter accepted stops drawing every miss
+    /// once it sends one. A near-cap refusal already held is kept, since it
+    /// still says what the stale view may be missing; the next accepted
+    /// filter clears either.
+    pub fn mark_filter_saturated(&mut self, mut filter: BloomFilter) {
+        if self.data.refused_filter.is_none() {
+            filter.clear();
+            self.data.refused_filter = Some(filter);
+        }
+    }
+
     /// True when a miss against our view of them is not evidence that they
     /// cannot reach `target` (NV patch H). With a refused filter held, only
     /// when that filter claims the target: no false negatives, and the share
-    /// of misses it draws is at most its own FPR. Otherwise, only when no
-    /// filter has been accepted yet.
+    /// of misses it draws is at most its own FPR, and nothing after a
+    /// saturated refusal. Otherwise, only when no filter has been accepted
+    /// or refused yet.
     pub fn may_reach_beyond_view(&self, target: &NodeAddr) -> bool {
         match &self.data.refused_filter {
             Some(refused) => refused.contains(target),

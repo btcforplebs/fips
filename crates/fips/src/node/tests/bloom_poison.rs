@@ -391,3 +391,56 @@ async fn a_refused_announce_draws_at_most_its_own_fpr_and_a_saturated_one_draws_
         "draw {draw:.3} must be bounded by the refused filter's fpr {near_fpr:.3}"
     );
 }
+
+/// Tron's case: a parent that has never had a filter accepted. Before any
+/// announce the fallback is open (the honest window before the first one);
+/// an all-ones announce must close it, not leave it open for every target.
+#[tokio::test]
+async fn a_saturated_announce_from_a_fresh_parent_closes_the_fallback() {
+    let mut node = make_node();
+    let peer_addr = inject_peer(&mut node);
+    const N: u32 = 4000;
+    assert!(
+        node.get_peer(&peer_addr)
+            .unwrap()
+            .inbound_filter()
+            .is_none(),
+        "precondition: no filter accepted yet"
+    );
+    assert_eq!(
+        fallback_draw(&node, &peer_addr, N),
+        1.0,
+        "before any announce the parent may reach anything"
+    );
+
+    let all_ones = BloomFilter::from_bytes(
+        vec![0xFFu8; DEFAULT_FILTER_SIZE_BITS / 8],
+        DEFAULT_HASH_COUNT,
+    )
+    .unwrap();
+    node.handle_filter_announce(
+        &peer_addr,
+        &encode_payload(&FilterAnnounce::new(all_ones, 1)),
+    )
+    .await;
+    assert!(
+        node.get_peer(&peer_addr)
+            .unwrap()
+            .inbound_filter()
+            .is_none(),
+        "precondition: all-ones refused"
+    );
+    assert_eq!(
+        fallback_draw(&node, &peer_addr, N),
+        0.0,
+        "a saturated refusal must close the fallback on a fresh parent"
+    );
+
+    // An accepted filter later clears the mark: the view is current again.
+    let mut clean = BloomFilter::new();
+    clean.insert(&NodeAddr::from_bytes([7u8; 16]));
+    node.handle_filter_announce(&peer_addr, &encode_payload(&FilterAnnounce::new(clean, 2)))
+        .await;
+    assert_eq!(node.get_peer(&peer_addr).unwrap().filter_sequence(), 2);
+    assert_eq!(fallback_draw(&node, &peer_addr, N), 0.0, "current filter");
+}
