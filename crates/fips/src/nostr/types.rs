@@ -102,6 +102,7 @@ impl From<&crate::config::NostrRendezvousConfig> for super::machine::params::Par
             punch_interval_ms: c.punch_interval_ms,
             punch_duration_ms: c.punch_duration_ms,
             share_local_candidates: c.share_local_candidates,
+            local_candidate_ips: c.local_candidate_ips.clone(),
             protocol_mismatch_cooldown_secs: c.protocol_mismatch_cooldown_secs,
             max_concurrent_incoming_offers: c.max_concurrent_incoming_offers,
             max_concurrent_offers_per_npub: c.max_concurrent_offers_per_npub,
