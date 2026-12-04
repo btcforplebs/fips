@@ -742,15 +742,31 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     }
 
     /// A session's socket is bound at `local`: read the local candidates
-    /// first when they are shared, then observe.
+    /// first when they are shared, then observe. Configured candidate
+    /// addresses replace the read.
     pub(super) fn session_bound(&mut self, key: Key, local: SocketAddr, now: Now<I>) {
         let share = self.params.share_local_candidates;
-        let req = share.then(|| ReqId(self.id()));
+        let configured = share && !self.params.local_candidate_ips.is_empty();
+        let req = (share && !configured).then(|| ReqId(self.id()));
+        let configured_addresses = if configured {
+            let observed: Vec<_> = self
+                .params
+                .local_candidate_ips
+                .iter()
+                .map(|ip| Some(*ip))
+                .collect();
+            local_addresses(local, local_candidates(&[], &observed))
+        } else {
+            Vec::new()
+        };
         let Some(session) = self.sessions.get(key) else {
             return;
         };
         session.local = Some(local);
-        if let Some(req) = req {
+        if configured {
+            session.local_addresses = configured_addresses;
+            self.observe(key, now);
+        } else if let Some(req) = req {
             session.stage = Stage::Candidates(req);
             self.actions.push_back(Action::ReadInterfaces {
                 req,
@@ -775,14 +791,7 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                     return;
                 };
                 session.local_addresses =
-                    offerable(local_candidates(&entries, &observed), local.is_ipv4())
-                        .into_iter()
-                        .map(|ip| TraversalAddress {
-                            protocol: "udp".to_string(),
-                            ip,
-                            port: local.port(),
-                        })
-                        .collect();
+                    local_addresses(local, local_candidates(&entries, &observed));
                 self.observe(key, now);
             }
             (Stage::OnLink(_), Interfaces::OnLink(on_link)) => self.plan(key, &on_link, now),
@@ -1399,4 +1408,17 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     pub(super) fn is_signal(event: &Event) -> bool {
         event.kind == Kind::Custom(SIGNAL_KIND)
     }
+}
+
+/// The local candidates a session bound at `local` offers: those of its
+/// family, each on its port.
+fn local_addresses(local: SocketAddr, candidates: Vec<String>) -> Vec<TraversalAddress> {
+    offerable(candidates, local.is_ipv4())
+        .into_iter()
+        .map(|ip| TraversalAddress {
+            protocol: "udp".to_string(),
+            ip,
+            port: local.port(),
+        })
+        .collect()
 }

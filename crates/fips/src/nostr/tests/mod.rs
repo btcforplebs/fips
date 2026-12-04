@@ -2657,6 +2657,7 @@ fn the_machine_params_copy_each_value_from_its_own_config_key() {
         punch_interval_ms: 71,
         punch_duration_ms: 73,
         share_local_candidates: true,
+        local_candidate_ips: vec!["192.168.4.82".parse().unwrap()],
         protocol_mismatch_cooldown_secs: 79,
         max_concurrent_incoming_offers: 83,
         max_concurrent_offers_per_npub: 89,
@@ -2683,6 +2684,10 @@ fn the_machine_params_copy_each_value_from_its_own_config_key() {
     assert_eq!(params.punch_interval_ms, 71);
     assert_eq!(params.punch_duration_ms, 73);
     assert!(params.share_local_candidates);
+    assert_eq!(
+        params.local_candidate_ips,
+        vec!["192.168.4.82".parse::<std::net::IpAddr>().unwrap()]
+    );
     assert_eq!(params.protocol_mismatch_cooldown_secs, 79);
     assert_eq!(params.max_concurrent_incoming_offers, 83);
     assert_eq!(params.max_concurrent_offers_per_npub, 89);

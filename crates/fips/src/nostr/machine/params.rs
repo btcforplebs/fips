@@ -4,6 +4,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 use core::time::Duration;
 
 /// How long a subscribe, and an inbox relay list publish, may take.
@@ -100,6 +101,9 @@ pub struct Params {
     /// Whether a traversal offers this host's own addresses as same-LAN
     /// candidates.
     pub share_local_candidates: bool,
+    /// With `share_local_candidates`, the addresses offered in place of the
+    /// interfaces' (empty: read the interfaces).
+    pub local_candidate_ips: Vec<IpAddr>,
     /// How long a peer whose datagrams carry another FMP version is not
     /// traversed again, in seconds.
     pub protocol_mismatch_cooldown_secs: u64,

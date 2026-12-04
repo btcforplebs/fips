@@ -90,6 +90,7 @@ pub(super) fn params(cap: usize) -> Params {
         punch_interval_ms: 200,
         punch_duration_ms: 10_000,
         share_local_candidates: false,
+        local_candidate_ips: Vec::new(),
         protocol_mismatch_cooldown_secs: 86_400,
         max_concurrent_incoming_offers: 16,
         max_concurrent_offers_per_npub: 4,
