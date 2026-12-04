@@ -64,7 +64,14 @@ impl Node {
         // coord-cache LRU-touch side effect scoped to genuine forwards, as it
         // was when the TTL test ran inline ahead of it. Warming above has
         // already run, so the resolution observes freshly cached coords.
-        let next_hop = if datagram_ref.dest_addr != my_addr && datagram_ref.can_forward() {
+        //
+        // A leaf-only node never forwards (NV patch A): transit datagrams
+        // resolve no next hop and take the NoRoute path, which signals the
+        // source as usual.
+        let next_hop = if datagram_ref.dest_addr != my_addr
+            && datagram_ref.can_forward()
+            && !self.is_leaf_only()
+        {
             self.resolve_next_hop(&datagram_ref.dest_addr)
         } else {
             None

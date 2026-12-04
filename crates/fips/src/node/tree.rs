@@ -105,6 +105,14 @@ impl Node {
             crate::time::mono_ms()
         };
 
+        if !self.may_send_tree_announce(peer_addr) {
+            trace!(
+                peer = %self.peer_display_name(peer_addr),
+                "Leaf-only: not announcing tree position to a non-parent peer"
+            );
+            return Ok(());
+        }
+
         // Check rate limit
         let peer = match self.peers.get_mut(peer_addr) {
             Some(p) => p,
@@ -278,7 +286,9 @@ impl Node {
             return;
         }
 
-        if let Err(e) = announce.validate_semantics() {
+        // A leaf child may sit below the root at entry 0; only its parent
+        // accepts that (see `validate_semantics_for`, NV patch A).
+        if let Err(e) = announce.validate_semantics_for(Some(self.node_addr())) {
             self.metrics()
                 .tree
                 .record_reject(TreeReject::AncestryInvalid);

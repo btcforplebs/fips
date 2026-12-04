@@ -286,7 +286,13 @@ pub(super) async fn make_test_node_with_config(
     config: crate::config::Config,
     mtu: u16,
 ) -> TestNode {
-    let mut node = make_node_with(config);
+    make_test_node_from(make_node_with(config), mtu)
+}
+
+/// Put an already-built node on the in-process loopback transport, as
+/// [`make_test_node_with_config`] does for the node it builds; for a test
+/// that needs a chosen identity (`Node::with_identity`).
+pub(super) fn make_test_node_from(mut node: Node, mtu: u16) -> TestNode {
     let transport_id = TransportId::new(1);
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ReceivedPacket>();
