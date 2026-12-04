@@ -69,6 +69,11 @@ pub(super) struct PeerData {
     // === Bloom Filter ===
     /// What's reachable through them (inbound filter).
     pub(super) inbound_filter: Option<BloomFilter>,
+    /// Their latest FilterAnnounce if it was refused at the inbound FPR cap
+    /// within the near-cap band (NV patch H), so `inbound_filter` (if any) is
+    /// older than what they hold. Never routed on; it only bounds the lookup
+    /// parent fallback to the targets it claims.
+    pub(super) refused_filter: Option<BloomFilter>,
     /// Their filter's sequence number.
     pub(super) filter_sequence: u64,
     /// When we received their last filter (Unix milliseconds).
@@ -156,6 +161,7 @@ impl PeerData {
             last_tree_announce_sent_ms: None,
             pending_tree_announce: false,
             inbound_filter: None,
+            refused_filter: None,
             filter_sequence: 0,
             filter_received_at: 0,
             authenticated_at,
@@ -192,6 +198,7 @@ impl PeerData {
             last_tree_announce_sent_ms: _,
             pending_tree_announce: _,
             inbound_filter,
+            refused_filter,
             filter_sequence,
             filter_received_at,
             authenticated_at: _,
@@ -255,6 +262,7 @@ impl PeerData {
                     DataCell::Keep => {}
                     DataCell::Clear => {
                         *inbound_filter = None;
+                        *refused_filter = None;
                         *filter_sequence = 0;
                         *filter_received_at = 0;
                     }
@@ -387,6 +395,7 @@ impl PeerData {
             last_tree_announce_sent_ms: _,
             pending_tree_announce: _,
             inbound_filter: _,
+            refused_filter: _,
             filter_sequence: _,
             filter_received_at: _,
             authenticated_at: _,

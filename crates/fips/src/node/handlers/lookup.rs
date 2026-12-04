@@ -758,7 +758,9 @@ impl Node {
         // Tree-peer bloom-match selection + single encode live in the sans-IO
         // core. The core keeps the tree-only (no non-tree fallback) behavior;
         // the shell drives the sends and keeps all metrics/logging.
-        let actions = crate::proto::lookup::plan_initiate(&request, &NodeRoutingView::of(self));
+        let parent = self.lookup_parent_fallback(target);
+        let actions =
+            crate::proto::lookup::plan_initiate(&request, &NodeRoutingView::of(self), parent);
 
         let peer_count = actions.len();
 
@@ -786,6 +788,33 @@ impl Node {
         peer_count
     }
 
+    /// The tree parent a lookup falls back to when no peer's filter claims
+    /// the target (NV patch H): our parent, if we are not the root, it is a
+    /// peer in the table (as the bloom-match path takes them), and our view
+    /// of it may be missing `target`
+    /// (none accepted yet, or its latest filter was refused at the inbound
+    /// FPR cap and claims `target`). A current parent filter has no false
+    /// negatives, so a miss against it is a real miss and gets no fallback.
+    /// `None` otherwise.
+    ///
+    /// A leaf (NV patch A) originates lookups like any node, so its parent is
+    /// a fallback like any other; the leaf gates are on forwarding others'
+    /// lookups and datagrams, which this does not touch.
+    pub(in crate::node) fn lookup_parent_fallback(&self, target: &NodeAddr) -> Option<NodeAddr> {
+        let tree = self.tree_state();
+        if tree.is_root() {
+            return None;
+        }
+        let parent = *tree.my_declaration().parent_id();
+        if parent == *self.node_addr() {
+            return None;
+        }
+        self.peers
+            .get(&parent)
+            .filter(|peer| peer.may_reach_beyond_view(target))
+            .map(|_| parent)
+    }
+
     /// Initiate a discovery lookup if one is not already pending for this target.
     ///
     /// Checks: pending dedup, post-failure backoff (off by default), bloom
@@ -803,7 +832,10 @@ impl Node {
         // filter contains the target, it's not in the mesh. Reading `self.peers`
         // here keeps the `&mut self.lookup` borrow in `initiate_gate` from
         // overlapping the immutable peer-table read.
-        let reachable = self.peers.values().any(|peer| peer.may_reach(dest));
+        // A tree parent counts as reachable too: `plan_initiate` hands it the
+        // request when no filter claims the target (NV patch H).
+        let reachable = self.peers.values().any(|peer| peer.may_reach(dest))
+            || self.lookup_parent_fallback(dest).is_some();
 
         use crate::proto::lookup::InitiateDecision;
         match crate::proto::lookup::initiate_gate(&mut self.lookup, dest, now, reachable) {
