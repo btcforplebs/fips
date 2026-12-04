@@ -129,7 +129,7 @@
 #   -h, --help           Show this help
 #
 # Integration suites (default coverage):
-#   static-mesh, static-chain, gateway,
+#   static-mesh, static-chain, static-leaf, gateway,
 #   firewall, nat-cone, nat-symmetric,
 #   nat-lan, stun-faults,
 #   chaos-ethernet-mesh, chaos-ethernet-churn, chaos-tcp-mesh,
@@ -388,7 +388,7 @@ NIGHTLY_LONG=(
 )
 
 # All integration suites matching ci.yml
-STATIC_SUITES=(static-mesh static-chain)
+STATIC_SUITES=(static-mesh static-chain static-leaf)
 # Each entry: "display-name scenario [--flag value ...]". Longest expected
 # run first (scenario length plus about 45 s of setup and teardown), so the
 # slots, four by default, finish close together rather than one long
@@ -3053,7 +3053,7 @@ lane_L6() {
 run_suite() {
     local suite="$1"
     case "$suite" in
-        static-mesh|static-chain)
+        static-mesh|static-chain|static-leaf)
             run_static "${suite#static-}" ;;
         gateway)
             run_gateway ;;
