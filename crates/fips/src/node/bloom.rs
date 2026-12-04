@@ -347,11 +347,15 @@ impl Node {
             // (an honest parent whose reach outgrew the filter). A far-over-cap
             // one, up to all-ones, is the poisoning shape: it must not open the
             // ask-the-parent fallback, or a parent could draw every lookup by
-            // announcing a saturated filter.
-            if fpr <= max_fpr * REFUSED_FILTER_FALLBACK_FACTOR
-                && let Some(peer) = self.peers.get_mut(from)
-            {
-                peer.mark_filter_refused(announce.filter);
+            // announcing a saturated filter. That includes a parent with no
+            // accepted filter, whose fallback would otherwise stay open for
+            // every target: the far-over-cap refusal closes it.
+            if let Some(peer) = self.peers.get_mut(from) {
+                if fpr <= max_fpr * REFUSED_FILTER_FALLBACK_FACTOR {
+                    peer.mark_filter_refused(announce.filter);
+                } else {
+                    peer.mark_filter_saturated(announce.filter);
+                }
             }
             return;
         }
