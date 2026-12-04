@@ -926,9 +926,13 @@ impl PeeringReconciler {
         else {
             return Vec::new();
         };
+        // A peer that opted out of auto-reconnect (for example one an embedder
+        // adds at runtime) stays subject to `max_retries`; a peer that keeps
+        // the default (true) retries without limit, as before.
+        let reconnect = peer_config.auto_reconnect;
         let mut state = RetryState::new(peer_config);
         state.retry_count = 1;
-        state.reconnect = true;
+        state.reconnect = reconnect;
         let delay = backoff_ms(state.retry_count, base, cap);
         state.retry_after = Some(deadline(now, Duration::from_millis(delay)));
         self.retry_pending.insert(addr, state);
@@ -1505,9 +1509,8 @@ mod tests {
         let (_, addr, npub) = mk_peer();
         let mut policy = base_policy();
         policy.retry_max_retries = 3;
-        // A one-shot (non-reconnect) peer: schedule_retry seeds reconnect=true on
-        // first entry, so use on_handshake_timeout repeatedly on a non-reconnect
-        // seed to exercise the give-up path.
+        // Seed an entry already at the limit to exercise the give-up path on
+        // its own; the first-failure path is covered by the test below.
         policy.auto_connect_peers = vec![auto_peer(&npub)];
 
         let mut r = PeeringReconciler::default();
@@ -1521,6 +1524,48 @@ mod tests {
         let out = r.on_handshake_timeout(addr, peering_at(1_000), &policy, Gate::Reconciling);
         assert!(out.is_empty());
         assert_eq!(r.retry_pending_len(), 0, "exhausted retry is removed");
+    }
+
+    /// NV patch C: a peer with `auto_reconnect: false` that never connects is
+    /// given up after `max_retries` handshake timeouts, starting from its
+    /// first failure; a peer that keeps auto-reconnect is retried for good.
+    /// Fails with the old first-failure line (`reconnect = true` for every
+    /// peer), which redialed the one-shot peer forever.
+    #[test]
+    fn a_peer_without_auto_reconnect_is_given_up_from_its_first_failure() {
+        let (_, kept, kept_npub) = mk_peer();
+        let (_, one_shot, one_shot_npub) = mk_peer();
+        let mut policy = base_policy();
+        policy.retry_max_retries = 3;
+        let mut one_shot_cfg = auto_peer(&one_shot_npub);
+        one_shot_cfg.auto_reconnect = false;
+        policy.auto_connect_peers = vec![auto_peer(&kept_npub), one_shot_cfg];
+
+        let mut r = PeeringReconciler::default();
+        let mut given_up_after = None;
+        for failure in 1..=10u32 {
+            let now = peering_at(u64::from(failure) * 1_000);
+            let kept_out = r.on_handshake_timeout(kept, now, &policy, Gate::Reconciling);
+            assert!(
+                !kept_out.is_empty(),
+                "control: kept peer retried on failure {failure}"
+            );
+            let out = r.on_handshake_timeout(one_shot, now, &policy, Gate::Reconciling);
+            if out.is_empty() {
+                given_up_after = Some(failure);
+                break;
+            }
+        }
+        assert_eq!(
+            given_up_after,
+            Some(policy.retry_max_retries + 1),
+            "one-shot peer given up once its retries pass max_retries"
+        );
+        assert_eq!(
+            r.retry_pending_len(),
+            1,
+            "only the kept peer is still pending"
+        );
     }
 
     #[test]
