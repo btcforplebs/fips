@@ -28,14 +28,18 @@ struct Case {
     get: fn(&Config) -> u64,
 }
 
+/// The warning `apply_floors` logs when it raises `node.link_dead_timeout_secs`.
+const DEAD_MESSAGE: &str = "configured value is below twice the heartbeat interval, held between 10 s and 30 s, that a link must stay silent before it is declared dead; running at that floor";
+
 /// Every key `apply_floors` changes.
 const CASES: &[Case] = &[
     Case {
         key: "node.link_dead_timeout_secs",
-        message: "configured value is below the 30 s a link must stay silent before it is declared dead; running at 30 s",
-        used: 30,
-        outside: &[0, 3, 29],
-        inside: &[30, 31, 300],
+        message: DEAD_MESSAGE,
+        // The default heartbeat is 10 s, so the floor is twice that.
+        used: 20,
+        outside: &[0, 3, 19],
+        inside: &[20, 30, 300],
         set: |c, v| c.node.link_dead_timeout_secs = v,
         get: |c| c.node.link_dead_timeout_secs,
     },
@@ -507,4 +511,40 @@ fn applying_the_floors_twice_leaves_the_bounded_ladder_and_warns_nothing_the_sec
     });
     assert_eq!(config.node.lookup.attempt_timeouts_secs, ladder);
     assert!(logs.warnings().is_empty(), "{:?}", logs.lines());
+}
+
+/// `node.link_dead_timeout_secs` after `apply_floors` with the heartbeat at
+/// `heartbeat` and the dead timeout at `dead`, and the number of warnings.
+fn dead_after(heartbeat: u64, dead: u64) -> (u64, usize) {
+    let mut config = Config::default();
+    config.node.heartbeat_interval_secs = heartbeat;
+    config.node.link_dead_timeout_secs = dead;
+    let (config, logs) = capture_logs(|| {
+        config.apply_floors();
+        config
+    });
+    (config.node.link_dead_timeout_secs, logs.warnings().len())
+}
+
+#[test]
+fn a_phone_dead_timeout_of_12_s_over_a_5_s_heartbeat_is_kept_without_a_warning() {
+    // Two missed 5 s heartbeats fit inside 12 s, so the link is not reaped
+    // between heartbeats; the old fixed 30 s floor ran this at 30.
+    assert_eq!(dead_after(5, 12), (12, 0));
+}
+
+#[test]
+fn the_dead_timeout_floor_is_twice_the_heartbeat_held_between_10_and_30_s() {
+    // Twice the heartbeat.
+    assert_eq!(dead_after(7, 13), (14, 1));
+    assert_eq!(dead_after(7, 14), (14, 0));
+    // Never below 10 s, however short the heartbeat.
+    assert_eq!(dead_after(0, 0), (10, 1));
+    assert_eq!(dead_after(1, 3), (10, 1));
+    assert_eq!(dead_after(5, 9), (10, 1));
+    // Never above the old 30 s floor, however long the heartbeat.
+    assert_eq!(dead_after(20, 12), (30, 1));
+    assert_eq!(dead_after(600, 30), (30, 0));
+    // A heartbeat large enough to overflow the doubling still floors at 30.
+    assert_eq!(dead_after(u64::MAX, 1), (30, 1));
 }

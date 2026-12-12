@@ -11,9 +11,13 @@ use crate::proto::bloom::ACCEPT_FPR_CAP;
 use crate::proto::mmp::{MAX_OWD_WINDOW_SIZE, MIN_OWD_WINDOW_SIZE};
 use std::fmt::Display;
 
-/// Least time in seconds a link must stay silent before it is declared dead
-/// (FRC-1201 Section 6.4).
+/// Most the least dead-link time can be, in seconds: FRC-1201 Section 6.4's
+/// fixed 30 s floor, which this fork lowers to twice the heartbeat interval.
 const DEAD_FLOOR: u64 = 30;
+
+/// Least the least dead-link time can be, in seconds, however short the
+/// heartbeat: five failed-heartbeat retries at 2 s.
+const DEAD_MIN: u64 = 10;
 
 /// Least lifetime in seconds of a coordinate cache entry since it was last
 /// written or read (FRC-1404 Section 4.5.1).
@@ -62,13 +66,24 @@ impl Config {
         self.floor_owd();
     }
 
-    /// Raise `node.link_dead_timeout_secs` to 30 s.
+    /// Raise `node.link_dead_timeout_secs` to twice
+    /// `node.heartbeat_interval_secs`, held between 10 s and 30 s.
+    ///
+    /// Two heartbeats must be able to go missing before a link is reaped, so
+    /// a healthy link is never reaped between heartbeats. The fixed 30 s floor
+    /// made a phone's 12 s over a 5 s heartbeat run at 30 s, which is how long
+    /// a broken link lingered after a Wi-Fi to cellular switch.
     fn floor_linkdead(&mut self) {
+        let floor = self
+            .node
+            .heartbeat_interval_secs
+            .saturating_mul(2)
+            .clamp(DEAD_MIN, DEAD_FLOOR);
         raise(
             "node.link_dead_timeout_secs",
             &mut self.node.link_dead_timeout_secs,
-            DEAD_FLOOR,
-            "configured value is below the 30 s a link must stay silent before it is declared dead; running at 30 s",
+            floor,
+            "configured value is below twice the heartbeat interval, held between 10 s and 30 s, that a link must stay silent before it is declared dead; running at that floor",
         );
     }
 

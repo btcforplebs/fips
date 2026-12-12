@@ -232,7 +232,7 @@ The floor and clamp warnings:
 
 | Key | Configured | The node |
 | --- | ---------- | -------- |
-| `node.link_dead_timeout_secs` | below 30, `0` included | runs at 30 |
+| `node.link_dead_timeout_secs` | below twice `node.heartbeat_interval_secs` held between 10 and 30, `0` included | runs at that floor |
 | `node.cache.coord_ttl_secs` | below 300 | runs at 300 |
 | `node.bloom.update_debounce_ms` | below 500 | runs at 500 |
 | `node.bloom.max_inbound_fpr` | outside `[0.20, 1.0)`, or not a number | runs at 0.20 |
