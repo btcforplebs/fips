@@ -2630,7 +2630,7 @@ impl Node {
             })
             .unwrap_or_default();
         // Relays of origin of the cached adverts, by npub (empty likewise).
-        let mut advert_relays = self
+        let advert_relays = self
             .nostr_rendezvous_handle()
             .map(|d| d.advert_relays_snapshot())
             .unwrap_or_default();
@@ -2674,7 +2674,7 @@ impl Node {
                     consecutive_failures: nostr.map(|s| s.consecutive_failures).unwrap_or(0),
                     cooldown_until_ms: nostr.and_then(|s| s.cooldown_until_ms),
                     last_observed_skew_ms: nostr.and_then(|s| s.last_observed_skew_ms),
-                    advert_relays: advert_relays.remove(&peer.npub()).unwrap_or_default(),
+                    advert_relays: advert_relays.get(&peer.npub()).cloned().unwrap_or_default(),
                 };
 
                 let noise = peer.noise_session().map(|session| snap::PeerNoiseCounters {

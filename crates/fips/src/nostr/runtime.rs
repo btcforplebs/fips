@@ -356,8 +356,9 @@ impl NostrRendezvous {
     /// The relays of origin of each cached advert, newest first, by author
     /// npub, for `show_peers`: as of the engine's last change to them.
     /// Authors whose advert came only by a fetch are left out.
-    pub fn advert_relays_snapshot(&self) -> BTreeMap<String, Vec<AdvertRelaySeen>> {
-        self.status.load().advert_relays.clone()
+    /// Shared with the status, so reading it copies nothing.
+    pub fn advert_relays_snapshot(&self) -> Arc<BTreeMap<String, Vec<AdvertRelaySeen>>> {
+        Arc::clone(&self.status.load().advert_relays)
     }
 
     /// Stale-advert re-check (B6). Called by lifecycle on the
@@ -848,9 +849,9 @@ impl NostrRendezvous {
             event: Box::new(event),
         })
         .await;
-        // The pump reads the stand-in channel on its own; give it the
-        // notification's turn before asking it to settle.
-        for _ in 0..50 {
+        // The pump reads the stand-in channel on its own and rebuilds the
+        // relays of origin at most once a second, so wait up to 3 s.
+        for _ in 0..300 {
             self.settled_for_test().await;
             let noted = self
                 .status

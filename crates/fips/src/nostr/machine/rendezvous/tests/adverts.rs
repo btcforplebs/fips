@@ -309,8 +309,11 @@ fn the_cache_full_warning_is_released_a_minute_after_the_cache_drops_below_its_c
         outcome: Ok(Vec::new()),
     });
     let below_at = h.ms;
+    // The eviction changed the relays of origin, rebuilt a second on.
+    assert_eq!(h.m.poll_timeout(), Some(TestInstant(below_at + 1_000)));
+    assert!(logs(&h.advance(1_000)).is_empty());
     assert_eq!(h.m.poll_timeout(), Some(TestInstant(below_at + 60_000)));
-    assert!(logs(&h.advance(59_999)).is_empty());
+    assert!(logs(&h.advance(58_999)).is_empty());
     assert_eq!(logs(&h.advance(1)), vec![Log::CacheBelowCap { refused: 1 }]);
 }
 
@@ -695,6 +698,8 @@ fn the_relays_that_deliver_an_advert_reach_the_status_newest_first() {
 fn an_advert_refused_by_a_full_cache_or_forged_records_no_relay() {
     let mut h = Harness::new(params(2));
     fill_and_refuse(&mut h);
+    let _ = h.m.take_status();
+    h.advance(1_000);
     let status = h.m.take_status().expect("the admitted adverts' relays");
     assert!(origins(&status, &npub(NODE_C_SECRET)).is_empty());
     assert_eq!(status.advert_relays.len(), 2);
@@ -719,8 +724,80 @@ fn an_evicted_advert_leaves_the_status_with_its_relays() {
         req: fetch[0].0,
         outcome: Ok(Vec::new()),
     });
-    let status = h.m.take_status().expect("the eviction changes the status");
+    // The eviction resets the streak, a status of its own, but the relays
+    // wait for the next rebuild, a second after the last.
+    let _ = h.m.take_status();
+    h.advance(1_000);
+    let status = h.m.take_status().expect("the rebuild changes the status");
     assert!(status.advert_relays.is_empty());
+}
+
+#[test]
+fn the_relays_of_origin_are_rebuilt_at_most_once_a_second() {
+    let mut h = Harness::new(params(10));
+    let created = h.unix_secs();
+    let advert = advert_by(NODE_B_SECRET, created, &body("8.8.8.8:443"));
+    h.input(delivered_by("wss://one.example", advert.clone()));
+    let first = h.m.take_status().expect("the first relay is shown at once");
+    let rebuilt_at = h.ms;
+
+    // A flood of deliveries inside the second rebuilds nothing.
+    for i in 0..20 {
+        h.advance(10);
+        h.input(delivered_by(&format!("wss://r{i}.example"), advert.clone()));
+        assert!(
+            h.m.take_status().is_none(),
+            "delivery {i} rebuilt the relays"
+        );
+    }
+    assert_eq!(
+        h.m.poll_timeout(),
+        Some(TestInstant(rebuilt_at + 1_000)),
+        "a rebuild is due a second after the last"
+    );
+    h.advance(rebuilt_at + 1_000 - h.ms);
+    let status =
+        h.m.take_status()
+            .expect("the due rebuild changes the status");
+    assert_eq!(origins(&status, &npub(NODE_B_SECRET)).len(), 8);
+    assert!(!std::sync::Arc::ptr_eq(
+        &first.advert_relays,
+        &status.advert_relays
+    ));
+
+    // With nothing changed, no rebuild is due.
+    assert!(h.m.poll_timeout().is_none_or(|at| at.0 > h.ms + 1_000));
+}
+
+#[test]
+fn a_relay_url_is_shown_without_its_credentials_query_or_fragment() {
+    let mut h = Harness::new(params(10));
+    let advert = advert_by(NODE_B_SECRET, h.unix_secs(), &body("8.8.8.8:443"));
+    h.input(delivered_by(
+        "wss://user:token@relay.example:4443/nostr?auth=secret#frag",
+        advert,
+    ));
+    let status = h.m.take_status().unwrap();
+    let shown = origins(&status, &npub(NODE_B_SECRET));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "wss://relay.example:4443/nostr");
+}
+
+#[test]
+fn relay_label_keeps_scheme_host_port_and_path_only() {
+    for (url, label) in [
+        ("wss://relay.example/", "wss://relay.example/"),
+        ("wss://relay.example", "wss://relay.example"),
+        ("wss://u:p@relay.example/", "wss://relay.example/"),
+        (
+            "wss://u@relay.example:7777/x/y?k=v",
+            "wss://relay.example:7777/x/y",
+        ),
+        ("ws://[::1]:8080/#f", "ws://[::1]:8080/"),
+        ("wss://relay.example/?auth=a@b", "wss://relay.example/"),
+    ] {
+        assert_eq!(relay_label(url), label, "{url}");
+    }
 }
 
 #[test]

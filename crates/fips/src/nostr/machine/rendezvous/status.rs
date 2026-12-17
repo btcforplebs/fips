@@ -8,9 +8,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use fips_core::time::Instant;
+use alloc::sync::Arc;
 
-use super::super::adverts::cache::Cache;
 use super::super::traversal::failures::{FailureState, NpubFailureRecord};
 use super::super::types::{AdvertRelaySeen, NostrPeerFailureView};
 
@@ -21,15 +20,19 @@ pub struct Status {
     pub failures: BTreeMap<String, NpubFailureRecord>,
     /// The relays that delivered each cached advert, newest first, by
     /// author npub; authors no relay delivered are left out.
-    pub advert_relays: BTreeMap<String, Vec<AdvertRelaySeen>>,
+    /// Rebuilt at most once a second, so up to a second behind the cache.
+    pub advert_relays: Arc<BTreeMap<String, Vec<AdvertRelaySeen>>>,
 }
 
 impl Status {
-    /// The status `failures` and the advert `cache` give.
-    pub fn of<I: Instant>(failures: &FailureState, cache: &Cache<I>) -> Self {
+    /// The status `failures` and the relays of origin `advert_relays` give.
+    pub fn of(
+        failures: &FailureState,
+        advert_relays: Arc<BTreeMap<String, Vec<AdvertRelaySeen>>>,
+    ) -> Self {
         Self {
             failures: failures.snapshot().into_iter().collect(),
-            advert_relays: cache.relay_origins(),
+            advert_relays,
         }
     }
 
