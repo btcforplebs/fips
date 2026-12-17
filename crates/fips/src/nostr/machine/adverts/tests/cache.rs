@@ -440,3 +440,89 @@ fn the_cache_full_warning_fires_once_and_releases_after_a_minute_below_the_cap()
         "released once"
     );
 }
+
+// --- relays of origin -------------------------------------------------
+
+fn seen(relays: &[AdvertRelaySeen]) -> Vec<(&str, u64)> {
+    relays
+        .iter()
+        .map(|r| (r.relay.as_str(), r.seen_at_ms))
+        .collect()
+}
+
+#[test]
+fn a_relay_of_origin_is_noted_newest_first_once_per_relay() {
+    let mut m = machine();
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9000")]), 100, 5000, 0);
+    assert!(m.advert_relays("npub1peer").is_empty(), "none until noted");
+
+    assert!(m.note_relay("npub1peer", "wss://a", 10));
+    assert!(m.note_relay("npub1peer", "wss://b", 20));
+    assert_eq!(
+        seen(m.advert_relays("npub1peer")),
+        vec![("wss://b", 20), ("wss://a", 10)]
+    );
+
+    // The same relay again moves to the front with its new time, once.
+    assert!(m.note_relay("npub1peer", "wss://a", 30));
+    assert_eq!(
+        seen(m.advert_relays("npub1peer")),
+        vec![("wss://a", 30), ("wss://b", 20)]
+    );
+    assert!(
+        !m.note_relay("npub1peer", "wss://a", 30),
+        "the same delivery twice changes nothing"
+    );
+}
+
+#[test]
+fn a_relay_is_not_noted_for_an_author_not_cached() {
+    let mut m = machine();
+    assert!(!m.note_relay("npub1stranger", "wss://a", 10));
+    assert!(m.advert_relays("npub1stranger").is_empty());
+    assert!(m.relay_origins().is_empty());
+}
+
+#[test]
+fn an_entry_keeps_at_most_eight_relays_dropping_the_one_seen_longest_ago() {
+    let mut m = machine();
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9000")]), 100, 5000, 0);
+    for i in 0..10u64 {
+        m.note_relay("npub1peer", &format!("wss://r{i}"), i);
+    }
+    let relays = seen(m.advert_relays("npub1peer"));
+    assert_eq!(relays.len(), MAX_ADVERT_RELAYS);
+    assert_eq!(relays.first(), Some(&("wss://r9", 9)));
+    assert_eq!(relays.last(), Some(&("wss://r2", 2)));
+}
+
+#[test]
+fn relays_of_origin_survive_an_update_and_go_with_the_entry() {
+    let mut m = machine();
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9000")]), 100, 5000, 0);
+    m.note_relay("npub1peer", "wss://a", 10);
+    // A newer advert from the same author keeps the relays it came on.
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9001")]), 200, 5000, 0);
+    assert_eq!(seen(m.advert_relays("npub1peer")), vec![("wss://a", 10)]);
+    m.observe_advert("npub1other", advert(vec![ep("1.2.3.4:9002")]), 100, 5000, 0);
+    assert_eq!(
+        m.relay_origins().keys().collect::<Vec<_>>(),
+        vec!["npub1peer"],
+        "an author no relay delivered is left out"
+    );
+
+    m.remove("npub1peer");
+    assert!(m.relay_origins().is_empty());
+    // An author admitted again starts with no relays.
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9000")]), 300, 5000, 0);
+    assert!(m.advert_relays("npub1peer").is_empty());
+}
+
+#[test]
+fn an_expired_entry_takes_its_relays_with_it() {
+    let mut m = machine();
+    m.observe_advert("npub1peer", advert(vec![ep("1.2.3.4:9000")]), 100, 5000, 0);
+    m.note_relay("npub1peer", "wss://a", 10);
+    m.prune(5000);
+    assert!(m.relay_origins().is_empty());
+}

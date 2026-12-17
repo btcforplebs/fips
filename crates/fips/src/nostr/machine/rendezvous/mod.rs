@@ -488,7 +488,7 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
         if !core::mem::take(&mut self.status_changed) {
             return None;
         }
-        Some(Status::of(&self.failures))
+        Some(Status::of(&self.failures, &self.cache))
     }
 
     /// When the cache's earliest entry is due to go, on the monotonic clock,
@@ -546,6 +546,10 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
 
     fn prune(&mut self, now_ms: u64) {
         let report = self.cache.prune(now_ms);
+        if report.expired + report.evicted > 0 {
+            // A removed entry takes its relays of origin out of the status.
+            self.status_changed = true;
+        }
         if report.evicted > 0 {
             self.log(Log::CacheEvicted {
                 evicted: report.evicted,
@@ -1053,9 +1057,9 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     }
 
     /// Cache an advert a relay delivered, if it passes the ingest checks,
-    /// then prune. A forged advert is counted; any other refusal is
-    /// silent.
-    fn relay_event(&mut self, _relay: RelayUrl, event: Box<Event>, now: Now<I>) {
+    /// and record `relay` as one of its relays of origin, then prune. A
+    /// forged advert is counted; any other refusal is silent.
+    fn relay_event(&mut self, relay: RelayUrl, event: Box<Event>, now: Now<I>) {
         if event.kind != Kind::Custom(ADVERT_KIND) {
             return;
         }
@@ -1069,6 +1073,15 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                     checked.valid_until_ms,
                     now.unix_ms,
                 );
+                if matches!(
+                    admission,
+                    AdvertAdmission::Admitted | AdvertAdmission::Updated
+                ) && self
+                    .cache
+                    .note_relay(&checked.author_npub, relay.as_str(), now.unix_ms)
+                {
+                    self.status_changed = true;
+                }
                 match admission {
                     AdvertAdmission::Admitted | AdvertAdmission::Updated
                         if checked.author_npub != self.npub =>

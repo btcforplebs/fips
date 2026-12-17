@@ -2629,6 +2629,11 @@ impl Node {
                     .collect()
             })
             .unwrap_or_default();
+        // Relays of origin of the cached adverts, by npub (empty likewise).
+        let mut advert_relays = self
+            .nostr_rendezvous_handle()
+            .map(|d| d.advert_relays_snapshot())
+            .unwrap_or_default();
 
         // Cold-start gate for effective_depth, mirroring `evaluate_parent`:
         // if any peer has an SRTT measurement, unmeasured peers are excluded
@@ -2669,6 +2674,7 @@ impl Node {
                     consecutive_failures: nostr.map(|s| s.consecutive_failures).unwrap_or(0),
                     cooldown_until_ms: nostr.and_then(|s| s.cooldown_until_ms),
                     last_observed_skew_ms: nostr.and_then(|s| s.last_observed_skew_ms),
+                    advert_relays: advert_relays.remove(&peer.npub()).unwrap_or_default(),
                 };
 
                 let noise = peer.noise_session().map(|session| snap::PeerNoiseCounters {

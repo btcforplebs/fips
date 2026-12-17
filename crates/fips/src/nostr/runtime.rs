@@ -9,7 +9,7 @@
 //! to the node (an adopted traversal, a failed connect) arrive on one
 //! channel, drained each tick.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 #[cfg(test)]
@@ -57,8 +57,8 @@ use super::types::ADVERT_IDENTIFIER;
 #[cfg(test)]
 use super::types::OverlayAdvert;
 use super::types::{
-    BootstrapError, BootstrapEvent, FailureReply, NostrFailureDecision, NostrPeerFailureView,
-    NostrRefetchOutcome, OverlayEndpointAdvert,
+    AdvertRelaySeen, BootstrapError, BootstrapEvent, FailureReply, NostrFailureDecision,
+    NostrPeerFailureView, NostrRefetchOutcome, OverlayEndpointAdvert,
 };
 use crate::config::{NostrRendezvousConfig, PeerConfig};
 
@@ -351,6 +351,13 @@ impl NostrRendezvous {
     /// the engine's last change to it.
     pub fn failure_state_snapshot(&self) -> Vec<NostrPeerFailureView> {
         self.status.load().failure_views()
+    }
+
+    /// The relays of origin of each cached advert, newest first, by author
+    /// npub, for `show_peers`: as of the engine's last change to them.
+    /// Authors whose advert came only by a fetch are left out.
+    pub fn advert_relays_snapshot(&self) -> BTreeMap<String, Vec<AdvertRelaySeen>> {
+        self.status.load().advert_relays.clone()
     }
 
     /// Stale-advert re-check (B6). Called by lifecycle on the
@@ -802,6 +809,60 @@ impl NostrRendezvous {
         advert: super::types::CachedOverlayAdvert,
     ) {
         let _ = ask(&self.inbox, |tx| Msg::InsertAdvert { npub, advert, tx }).await;
+    }
+
+    /// Deliver an advert of `endpoint` by `author`, signed now under the
+    /// default configuration's app tag, as `relay` delivers it on the advert
+    /// subscription (through the admission policy), and wait until the pump
+    /// has handled it.
+    pub(crate) async fn deliver_advert_for_test(
+        &self,
+        relay: &str,
+        author: &crate::Identity,
+        endpoint: OverlayEndpointAdvert,
+    ) {
+        let config = NostrRendezvousConfig::default();
+        let mut keypair = author.keypair();
+        let signer = NodeSigner::new(SecretKey::from(keypair.secret_key()));
+        keypair.non_secure_erase();
+        let advert = OverlayAdvert {
+            identifier: ADVERT_IDENTIFIER.to_string(),
+            version: super::types::ADVERT_VERSION,
+            endpoints: vec![endpoint],
+            signal_relays: None,
+            stun_servers: None,
+        };
+        let event = advert_event(
+            &signer,
+            &advert,
+            &config.app,
+            config.advert_ttl_secs,
+            now_ms(),
+        )
+        .expect("advert event");
+        let relay_url = RelayUrl::parse(relay).expect("relay url");
+        let npub = fips_core::identity::encode_npub(&author.pubkey());
+        self.deliver_for_test(ClientNotification::Event {
+            relay_url: relay_url.clone(),
+            subscription_id: nostr::prelude::SubscriptionId::new("adverts"),
+            event: Box::new(event),
+        })
+        .await;
+        // The pump reads the stand-in channel on its own; give it the
+        // notification's turn before asking it to settle.
+        for _ in 0..50 {
+            self.settled_for_test().await;
+            let noted = self
+                .status
+                .load()
+                .advert_relays
+                .get(&npub)
+                .is_some_and(|relays| relays.iter().any(|r| r.relay == relay_url.as_str()));
+            if noted {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// The authors the advert cache currently protects.

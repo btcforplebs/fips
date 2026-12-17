@@ -318,6 +318,7 @@ the one whose last failure is oldest, which clears its streak and cooldown.
 | `cooldown_until_ms` | When the current cooldown ends, Unix ms, or `null`. Each failure once the streak has reached the threshold sets it `node.rendezvous.nostr.extended_cooldown_secs` ahead, and a protocol mismatch sets it `protocol_mismatch_cooldown_secs` ahead. A further mismatch while that mismatch cooldown is still running does not extend it: the value stays at the later of its current setting and that cooldown's end. |
 | `in_cooldown` | Whether `cooldown_until_ms` is set. The node does not clear it when the time passes, only when `consecutive_failures` is set to 0 as above, so compare `cooldown_until_ms` with the current time to tell whether the cooldown is still running. |
 | `last_observed_skew_ms` | The peer's clock less this node's, in ms, estimated from the peer's last answer to an offer; positive when the peer's clock is ahead. `null` before one. It is kept across a success. |
+| `advert_relays` | The relays that delivered the peer's cached advert (kind 37195) on the advert subscription, newest first: each `{relay, seen_at_ms}`, `seen_at_ms` the Unix ms of that relay's last delivery of the cached advert. At most 8, dropping the one seen longest ago. A relay that delivers an older advert than the cached one is not listed. Kept when the peer's advert is replaced by a newer one, and gone with the cached advert. Empty when no relay delivered it: no advert cached, or one that came only by a fetch, which does not say which relay answered. |
 
 #### Tree counters
 

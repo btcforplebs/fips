@@ -629,6 +629,8 @@ pub(crate) struct PeerNostrState {
     pub consecutive_failures: u32,
     pub cooldown_until_ms: Option<u64>,
     pub last_observed_skew_ms: Option<i64>,
+    /// The relays that delivered the peer's cached advert, newest first.
+    pub advert_relays: Vec<crate::nostr::AdvertRelaySeen>,
 }
 
 /// Noise session counters surfaced in `show_peers` (present when the peer has a

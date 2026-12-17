@@ -1,5 +1,6 @@
 //! What the node reads of rendezvous without waiting: the per-peer failure
-//! state, as of the last change to it. The shell keeps the latest
+//! state and the relays of origin of the cached adverts, as of the last
+//! change to them. The shell keeps the latest
 //! [`Status`] where the node's synchronous queries (the open-discovery
 //! sweep's cooldown check, `show peers`) read it.
 
@@ -7,21 +8,28 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fips_core::time::Instant;
+
+use super::super::adverts::cache::Cache;
 use super::super::traversal::failures::{FailureState, NpubFailureRecord};
-use super::super::types::NostrPeerFailureView;
+use super::super::types::{AdvertRelaySeen, NostrPeerFailureView};
 
 /// The rendezvous state the node reads synchronously.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     /// Each peer's failure record, by canonical npub.
     pub failures: BTreeMap<String, NpubFailureRecord>,
+    /// The relays that delivered each cached advert, newest first, by
+    /// author npub; authors no relay delivered are left out.
+    pub advert_relays: BTreeMap<String, Vec<AdvertRelaySeen>>,
 }
 
 impl Status {
-    /// The status `failures` gives.
-    pub fn of(failures: &FailureState) -> Self {
+    /// The status `failures` and the advert `cache` give.
+    pub fn of<I: Instant>(failures: &FailureState, cache: &Cache<I>) -> Self {
         Self {
             failures: failures.snapshot().into_iter().collect(),
+            advert_relays: cache.relay_origins(),
         }
     }
 

@@ -177,6 +177,16 @@ pub struct FailureReply {
     pub at_ms: u64,
 }
 
+/// A relay a cached advert was delivered by, and when it last was: the
+/// advert's relay of origin, as `show_peers` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvertRelaySeen {
+    /// The relay's URL, as the client pool names it.
+    pub relay: String,
+    /// Wall-clock ms of the last delivery of the cached advert by this relay.
+    pub seen_at_ms: u64,
+}
+
 /// Snapshot row for `show_peers` rendering of per-npub Nostr-traversal state.
 #[derive(Debug, Clone)]
 pub struct NostrPeerFailureView {

@@ -632,3 +632,103 @@ fn the_wildcard_notes_are_logged_once_per_assembly() {
     );
     assert_eq!(logs(&h.input(transports(vec![tcp]))), vec![note]);
 }
+
+/// `event` as `relay` delivers it.
+fn delivered_by(relay: &str, event: Event) -> Input {
+    Input::RelayEvent {
+        relay: nostr::types::RelayUrl::parse(relay).unwrap(),
+        event: Box::new(event),
+    }
+}
+
+/// The relays of origin the status gives for `npub`, as (relay, seen_at_ms).
+fn origins(status: &Status, npub: &str) -> Vec<(String, u64)> {
+    status
+        .advert_relays
+        .get(npub)
+        .map(|relays| {
+            relays
+                .iter()
+                .map(|r| (r.relay.clone(), r.seen_at_ms))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_relays_that_deliver_an_advert_reach_the_status_newest_first() {
+    let mut h = Harness::new(params(10));
+    let peer = npub(NODE_B_SECRET);
+    let created = h.unix_secs();
+    let advert = advert_by(NODE_B_SECRET, created, &body("8.8.8.8:443"));
+    h.input(delivered_by("wss://one.example", advert.clone()));
+    let first_at = h.now().unix_ms;
+    let status =
+        h.m.take_status()
+            .expect("a relay of origin changes the status");
+    assert_eq!(
+        origins(&status, &peer),
+        vec![("wss://one.example".to_string(), first_at)]
+    );
+
+    h.advance(1_000);
+    h.input(delivered_by("wss://two.example", advert));
+    let second_at = h.now().unix_ms;
+    let status = h.m.take_status().expect("a second relay changes it again");
+    assert_eq!(
+        origins(&status, &peer),
+        vec![
+            ("wss://two.example".to_string(), second_at),
+            ("wss://one.example".to_string(), first_at),
+        ]
+    );
+
+    // A relay still serving an older advert than the cached one is not
+    // where the cached advert was seen.
+    h.advance(1_000);
+    let older = advert_by(NODE_B_SECRET, created - 60, &body("8.8.8.8:443"));
+    h.input(delivered_by("wss://stale.example", older));
+    assert!(h.m.take_status().is_none(), "nothing changed");
+}
+
+#[test]
+fn an_advert_refused_by_a_full_cache_or_forged_records_no_relay() {
+    let mut h = Harness::new(params(2));
+    fill_and_refuse(&mut h);
+    let status = h.m.take_status().expect("the admitted adverts' relays");
+    assert!(origins(&status, &npub(NODE_C_SECRET)).is_empty());
+    assert_eq!(status.advert_relays.len(), 2);
+}
+
+#[test]
+fn an_evicted_advert_leaves_the_status_with_its_relays() {
+    let mut h = Harness::new(params(10));
+    let peer = npub(NODE_B_SECRET);
+    h.input(delivered_by(
+        "wss://one.example",
+        advert_by(NODE_B_SECRET, h.unix_secs(), &body("8.8.8.8:443")),
+    ));
+    assert!(!origins(&h.m.take_status().unwrap(), &peer).is_empty());
+
+    let reply = h.reply();
+    let fetch = fetches(&h.input(Input::Refetch {
+        key: key(NODE_B_SECRET),
+        reply,
+    }));
+    h.input(Input::FetchDone {
+        req: fetch[0].0,
+        outcome: Ok(Vec::new()),
+    });
+    let status = h.m.take_status().expect("the eviction changes the status");
+    assert!(status.advert_relays.is_empty());
+}
+
+#[test]
+fn a_fetched_advert_has_no_relay_of_origin() {
+    let mut h = Harness::new(params(10));
+    let advert = advert_by(NODE_B_SECRET, h.unix_secs(), &body("8.8.8.8:443"));
+    insert(&mut h, &advert);
+    assert!(inspect(&mut h, &npub(NODE_B_SECRET)).created_at.is_some());
+    let status = h.m.take_status().unwrap_or_default();
+    assert!(status.advert_relays.is_empty());
+}
