@@ -526,3 +526,26 @@ fn an_expired_entry_takes_its_relays_with_it() {
     m.prune(5000);
     assert!(m.relay_origins().is_empty());
 }
+
+#[test]
+fn a_protected_admission_that_evicts_an_entry_marks_the_relays_changed() {
+    let mut m = machine(); // cap 3
+    for npub in ["npub1a", "npub1b", "npub1c"] {
+        m.observe_advert(npub, advert(vec![ep("1.2.3.4:9000")]), 100, 5000, 0);
+    }
+    m.note_relay("npub1c", "wss://c", 10);
+    assert!(m.take_origins_changed());
+    assert!(!m.take_origins_changed(), "the mark clears");
+
+    m.set_protected(["npub1p".to_string()]);
+    let admitted = m.insert_fetched("npub1p", cached("npub1p", 100, 5000), 0);
+    assert_eq!(admitted, AdvertAdmission::Admitted);
+    assert!(
+        !m.relay_origins().contains_key("npub1c"),
+        "the newest unprotected entry made room"
+    );
+    assert!(
+        m.take_origins_changed(),
+        "the eviction marks the relays changed"
+    );
+}

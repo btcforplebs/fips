@@ -179,6 +179,11 @@ pub struct Cache<I> {
     cache: AdvertCache,
     /// The cache-full log latch.
     latch: BoundLatch<I>,
+    /// Whether the relays of origin may have changed since
+    /// [`Self::take_origins_changed`] last ran: a relay noted, an entry
+    /// added or removed by any path (an admission can evict or drop
+    /// expired entries to make room).
+    origins_changed: bool,
 }
 
 impl<I: Instant> Cache<I> {
@@ -191,6 +196,7 @@ impl<I: Instant> Cache<I> {
             protected: BTreeSet::new(),
             cache: AdvertCache::new(hasher),
             latch: BoundLatch::default(),
+            origins_changed: false,
         }
     }
 
@@ -241,6 +247,9 @@ impl<I: Instant> Cache<I> {
             };
             cache.entries.remove(&victim);
             evicted += 1;
+        }
+        if expired + evicted > 0 {
+            self.origins_changed = true;
         }
         PruneReport {
             expired,
@@ -308,6 +317,7 @@ impl<I: Instant> Cache<I> {
             },
         );
         relays.truncate(MAX_ADVERT_RELAYS);
+        self.origins_changed = true;
         true
     }
 
@@ -369,7 +379,15 @@ impl<I: Instant> Cache<I> {
 
     /// Remove a peer's cached advert (stale-check eviction).
     pub fn remove(&mut self, peer_npub: &str) {
-        self.cache.entries.remove(peer_npub);
+        if self.cache.entries.remove(peer_npub).is_some() {
+            self.origins_changed = true;
+        }
+    }
+
+    /// Whether the relays of origin may have changed since the last call,
+    /// clearing the mark.
+    pub fn take_origins_changed(&mut self) -> bool {
+        core::mem::take(&mut self.origins_changed)
     }
 
     /// The admission rule shared by the subscription and the fetch paths.
@@ -393,10 +411,12 @@ impl<I: Instant> Cache<I> {
                 cache.entries.remove(&victim);
             }
             cache.insert_new(npub, cached);
+            self.origins_changed = true;
             return AdvertAdmission::Admitted;
         }
         if cache.entries.len() < self.cache_max_entries {
             cache.insert_new(npub, cached);
+            self.origins_changed = true;
             return AdvertAdmission::Admitted;
         }
         let latch = &mut self.latch;

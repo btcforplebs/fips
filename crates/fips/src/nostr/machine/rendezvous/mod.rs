@@ -74,10 +74,6 @@ pub struct Now<I> {
     pub unix_ms: u64,
 }
 
-/// The advert cache for `params`: the configured cache cap, and one
-/// republish interval of lapse grace after an entry's horizon, so an honest
-/// author that misses one republish keeps its slot during a flood. Its map
-/// is keyed from `E`.
 /// How often, at most, the relays of origin are rebuilt into the status.
 /// Adverts from many relays can arrive faster than the node reads them, and
 /// a rebuild copies every cached entry's relays.
@@ -101,6 +97,10 @@ pub fn relay_label(url: &str) -> String {
     }
 }
 
+/// The advert cache for `params`: the configured cache cap, and one
+/// republish interval of lapse grace after an entry's horizon, so an honest
+/// author that misses one republish keeps its slot during a flood. Its map
+/// is keyed from `E`.
 pub fn advert_cache<I: Instant, E: EntropySource>(npub: String, params: &Params) -> Cache<I> {
     Cache::new(
         npub,
@@ -583,6 +583,9 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     /// go, and the release of the cache-full warning's latch.
     fn after_step(&mut self, now: Now<I>) {
         self.last_step = Some(now);
+        if self.cache.take_origins_changed() {
+            self.relays_dirty = true;
+        }
         if self.relays_rebuild_at().is_some_and(|at| now.mono >= at)
             || (self.relays_dirty && self.relays_rebuilt_at.is_none())
         {
@@ -605,10 +608,6 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
 
     fn prune(&mut self, now_ms: u64) {
         let report = self.cache.prune(now_ms);
-        if report.expired + report.evicted > 0 {
-            // A removed entry takes its relays of origin out of the status.
-            self.relays_dirty = true;
-        }
         if report.evicted > 0 {
             self.log(Log::CacheEvicted {
                 evicted: report.evicted,
@@ -1135,12 +1134,12 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                 if matches!(
                     admission,
                     AdvertAdmission::Admitted | AdvertAdmission::Updated
-                ) && self.cache.note_relay(
-                    &checked.author_npub,
-                    &relay_label(relay.as_str()),
-                    now.unix_ms,
                 ) {
-                    self.relays_dirty = true;
+                    self.cache.note_relay(
+                        &checked.author_npub,
+                        &relay_label(relay.as_str()),
+                        now.unix_ms,
+                    );
                 }
                 match admission {
                     AdvertAdmission::Admitted | AdvertAdmission::Updated
@@ -1318,7 +1317,6 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                 return NostrRefetchOutcome::Skipped;
             }
             self.cache.remove(&key.npub);
-            self.relays_dirty = true;
             self.reset_streak(&key.npub);
             return NostrRefetchOutcome::Evicted;
         };
