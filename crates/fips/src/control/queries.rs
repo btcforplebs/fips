@@ -242,6 +242,11 @@ pub fn show_peers(node: &Node) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Relays of origin of the cached adverts, by npub (empty likewise).
+    let advert_relays = node
+        .nostr_rendezvous_handle()
+        .map(|d| d.advert_relays_snapshot())
+        .unwrap_or_default();
 
     // Cold-start gate for effective_depth, mirroring `evaluate_parent`: when any
     // peer has an SRTT measurement, unmeasured peers are excluded; during cold
@@ -353,6 +358,11 @@ pub fn show_peers(node: &Node) -> Value {
                     .map(|s| json!(s))
                     .unwrap_or(Value::Null);
             }
+            // The relays that delivered this peer's cached advert, newest
+            // first; empty when none did (a nearby or configured peer, or
+            // an advert that came only by a fetch).
+            nostr_obj["advert_relays"] =
+                render_advert_relays(advert_relays.get(&npub).map_or(&[], |v| v.as_slice()));
             peer_json["nostr_traversal"] = nostr_obj;
 
             // Noise session counters (rekey urgency, replay window state)
@@ -417,6 +427,17 @@ pub fn show_peers(node: &Node) -> Value {
 
 /// Render a peer's paths as the `paths` array of its `show_peers` row, one
 /// object per path; `path_show` adds its own keys to each.
+/// `show_peers`' `nostr_traversal.advert_relays`: `[{relay, seen_at_ms}]`,
+/// newest first.
+pub(crate) fn render_advert_relays(relays: &[crate::nostr::AdvertRelaySeen]) -> Value {
+    Value::Array(
+        relays
+            .iter()
+            .map(|r| json!({"relay": r.relay, "seen_at_ms": r.seen_at_ms}))
+            .collect(),
+    )
+}
+
 pub(crate) fn render_paths(paths: &[super::snapshot::PeerPathRow]) -> Value {
     paths
         .iter()
@@ -568,6 +589,7 @@ pub(crate) fn show_peers_from_handle(handle: &super::read_handle::ControlReadHan
                     .last_observed_skew_ms
                     .map(|s| json!(s))
                     .unwrap_or(Value::Null),
+                "advert_relays": render_advert_relays(&nostr.advert_relays),
             });
 
             if let Some(noise) = &peer.noise {

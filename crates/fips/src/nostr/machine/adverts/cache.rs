@@ -9,7 +9,7 @@
 //! machine owns the cache, checks each Nostr event before offering its
 //! advert here, and logs what the returned decision says.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -18,13 +18,20 @@ use fips_core::entropy::EntropySource;
 use fips_core::time::Instant;
 use fips_core::utils::hash::{HashMap, KeyedHasher};
 
-use super::super::types::{CachedOverlayAdvert, OverlayAdvert, OverlayEndpointAdvert};
+use super::super::types::{
+    AdvertRelaySeen, CachedOverlayAdvert, OverlayAdvert, OverlayEndpointAdvert,
+};
 
 /// How long the advert cache must stay below its cap before the cache-full
 /// warning is re-armed. An advert flood that pushes the cache across its cap
 /// once per advert then produces at most two lines a minute: the warning when
 /// the cap is first reached and the release line once the hold has passed.
 const BOUND_LOG_HOLD: Duration = Duration::from_secs(60);
+
+/// How many relays of origin an entry keeps, the most recently seen ones.
+/// An advert goes to a handful of relays; the cap keeps a node configured
+/// with many advert relays from growing every entry with them.
+pub const MAX_ADVERT_RELAYS: usize = 8;
 
 /// What the cache did with one advert offered to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,12 @@ struct CacheEntry {
     /// Taken from `AdvertCache::next_seq` when the author was admitted and
     /// kept across replacements of the same author's advert.
     admitted_seq: u64,
+    /// The relays that delivered the cached advert on the subscription,
+    /// newest first, at most [`MAX_ADVERT_RELAYS`]. Kept across
+    /// replacements of the author's advert, since an author republishes to
+    /// the same relays; a fetched advert adds none (a fetch does not say
+    /// which relay answered).
+    relays: Vec<AdvertRelaySeen>,
 }
 
 /// The peer advert cache keyed by author npub, with the admission counter
@@ -123,6 +136,7 @@ impl AdvertCache {
             CacheEntry {
                 cached,
                 admitted_seq,
+                relays: Vec::new(),
             },
         );
     }
@@ -165,6 +179,11 @@ pub struct Cache<I> {
     cache: AdvertCache,
     /// The cache-full log latch.
     latch: BoundLatch<I>,
+    /// Whether the relays of origin may have changed since
+    /// [`Self::take_origins_changed`] last ran: a relay noted, an entry
+    /// added or removed by any path (an admission can evict or drop
+    /// expired entries to make room).
+    origins_changed: bool,
 }
 
 impl<I: Instant> Cache<I> {
@@ -177,6 +196,7 @@ impl<I: Instant> Cache<I> {
             protected: BTreeSet::new(),
             cache: AdvertCache::new(hasher),
             latch: BoundLatch::default(),
+            origins_changed: false,
         }
     }
 
@@ -228,6 +248,9 @@ impl<I: Instant> Cache<I> {
             cache.entries.remove(&victim);
             evicted += 1;
         }
+        if expired + evicted > 0 {
+            self.origins_changed = true;
+        }
         PruneReport {
             expired,
             evicted,
@@ -263,6 +286,61 @@ impl<I: Instant> Cache<I> {
             },
             now_ms,
         )
+    }
+
+    /// Record that `relay` delivered `peer_npub`'s cached advert at
+    /// `now_ms`. The caller calls it only after [`Self::observe_advert`]
+    /// admitted or updated the entry with that delivery, so a relay that
+    /// serves an older advert than the cached one is not recorded. Returns
+    /// whether the entry's relays changed: `false` when the author is not
+    /// cached.
+    ///
+    /// The relay moves to the front with its new time; past
+    /// [`MAX_ADVERT_RELAYS`] the relay seen longest ago is dropped.
+    pub fn note_relay(&mut self, peer_npub: &str, relay: &str, now_ms: u64) -> bool {
+        let Some(entry) = self.cache.entries.get_mut(peer_npub) else {
+            return false;
+        };
+        let relays = &mut entry.relays;
+        if relays
+            .first()
+            .is_some_and(|r| r.relay == relay && r.seen_at_ms == now_ms)
+        {
+            return false;
+        }
+        relays.retain(|r| r.relay != relay);
+        relays.insert(
+            0,
+            AdvertRelaySeen {
+                relay: relay.to_string(),
+                seen_at_ms: now_ms,
+            },
+        );
+        relays.truncate(MAX_ADVERT_RELAYS);
+        self.origins_changed = true;
+        true
+    }
+
+    /// The relays of origin of `peer_npub`'s cached advert, newest first;
+    /// empty when the author is not cached or no relay delivered it.
+    #[cfg(test)]
+    pub fn advert_relays(&self, peer_npub: &str) -> &[AdvertRelaySeen] {
+        self.cache
+            .entries
+            .get(peer_npub)
+            .map_or(&[], |entry| entry.relays.as_slice())
+    }
+
+    /// Every cached author with at least one relay of origin, and those
+    /// relays, newest first; lapsed entries included, since they are still
+    /// the author's latest advert.
+    pub fn relay_origins(&self) -> BTreeMap<String, Vec<AdvertRelaySeen>> {
+        self.cache
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.relays.is_empty())
+            .map(|(npub, entry)| (npub.clone(), entry.relays.clone()))
+            .collect()
     }
 
     /// Cache-hit lookup for the fetch path: return the cached advert body
@@ -301,7 +379,15 @@ impl<I: Instant> Cache<I> {
 
     /// Remove a peer's cached advert (stale-check eviction).
     pub fn remove(&mut self, peer_npub: &str) {
-        self.cache.entries.remove(peer_npub);
+        if self.cache.entries.remove(peer_npub).is_some() {
+            self.origins_changed = true;
+        }
+    }
+
+    /// Whether the relays of origin may have changed since the last call,
+    /// clearing the mark.
+    pub fn take_origins_changed(&mut self) -> bool {
+        core::mem::take(&mut self.origins_changed)
     }
 
     /// The admission rule shared by the subscription and the fetch paths.
@@ -325,10 +411,12 @@ impl<I: Instant> Cache<I> {
                 cache.entries.remove(&victim);
             }
             cache.insert_new(npub, cached);
+            self.origins_changed = true;
             return AdvertAdmission::Admitted;
         }
         if cache.entries.len() < self.cache_max_entries {
             cache.insert_new(npub, cached);
+            self.origins_changed = true;
             return AdvertAdmission::Admitted;
         }
         let latch = &mut self.latch;

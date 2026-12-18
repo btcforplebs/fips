@@ -22,6 +22,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::time::Duration;
@@ -54,8 +55,8 @@ use super::traversal::gate::SignalGate;
 use super::traversal::rules::short_id;
 use super::traversal::sessions::{Key as SessionKey, Sessions};
 use super::types::{
-    ADVERT_IDENTIFIER, ADVERT_KIND, CachedOverlayAdvert, NostrRefetchOutcome, OverlayAdvert,
-    OverlayEndpointAdvert, SIGNAL_KIND,
+    ADVERT_IDENTIFIER, ADVERT_KIND, AdvertRelaySeen, CachedOverlayAdvert, NostrRefetchOutcome,
+    OverlayAdvert, OverlayEndpointAdvert, SIGNAL_KIND,
 };
 pub use io::{
     Action, BindStage, ConnectId, Input, Interfaces, Outcome, PeerKey, Read, Reply, ReplyId, ReqId,
@@ -71,6 +72,29 @@ use status::Status;
 pub struct Now<I> {
     pub mono: I,
     pub unix_ms: u64,
+}
+
+/// How often, at most, the relays of origin are rebuilt into the status.
+/// Adverts from many relays can arrive faster than the node reads them, and
+/// a rebuild copies every cached entry's relays.
+pub const RELAYS_REBUILD_EVERY: Duration = Duration::from_secs(1);
+
+/// `url` as the status shows a relay: scheme, host, port and path, without
+/// the user info, query or fragment a configured relay URL can carry
+/// (`wss://user:token@relay/?auth=…`), since `show_peers` reaches every
+/// member of the control socket's group.
+pub fn relay_label(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        format!("{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    }
 }
 
 /// The advert cache for `params`: the configured cache cap, and one
@@ -155,6 +179,17 @@ pub struct Rendezvous<I: Instant, E: EntropySource> {
     failures: FailureState,
     /// Whether `failures` changed since the shell last took the status.
     status_changed: bool,
+    /// The relays of origin as the status last gave them, shared with
+    /// every status taken since, so a status that does not rebuild them
+    /// costs no copy.
+    advert_relays: Arc<BTreeMap<String, Vec<AdvertRelaySeen>>>,
+    /// Whether the cache's relays of origin changed since `advert_relays`
+    /// was rebuilt.
+    relays_dirty: bool,
+    /// When `advert_relays` was last rebuilt. A rebuild copies every
+    /// entry's relays, so it runs at most once per [`RELAYS_REBUILD_EVERY`]
+    /// however fast adverts arrive.
+    relays_rebuilt_at: Option<I>,
     /// The allowance for inbound signals ahead of any decryption.
     gate: SignalGate<I>,
     /// Inbound signals shed since start.
@@ -212,6 +247,9 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                 KeyedHasher::new::<E>(),
             ),
             status_changed: false,
+            advert_relays: Arc::new(BTreeMap::new()),
+            relays_dirty: false,
+            relays_rebuilt_at: None,
             gate: SignalGate::new(now.mono),
             shed: 0,
             forged: 0,
@@ -477,6 +515,7 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                 .and_then(|o| o.client.as_ref())
                 .and_then(Observation::deadline),
             self.sessions.deadline(),
+            self.relays_rebuild_at(),
         ]
         .into_iter()
         .flatten()
@@ -488,7 +527,7 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
         if !core::mem::take(&mut self.status_changed) {
             return None;
         }
-        Some(Status::of(&self.failures))
+        Some(Status::of(&self.failures, self.advert_relays.clone()))
     }
 
     /// When the cache's earliest entry is due to go, on the monotonic clock,
@@ -502,6 +541,18 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
             last.mono,
             Duration::from_millis(at.saturating_sub(last.unix_ms)),
         ))
+    }
+
+    /// When the relays of origin are next rebuilt into the status: a
+    /// [`RELAYS_REBUILD_EVERY`] after the last rebuild, while they have
+    /// changed since. `None` when nothing changed, or when they were never
+    /// rebuilt, which the step that changed them does at once.
+    fn relays_rebuild_at(&self) -> Option<I> {
+        if !self.relays_dirty {
+            return None;
+        }
+        self.relays_rebuilt_at
+            .map(|at| fips_core::time::deadline(at, RELAYS_REBUILD_EVERY))
     }
 
     /// The next action for the shell, in the order the machine queued them.
@@ -532,6 +583,17 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     /// go, and the release of the cache-full warning's latch.
     fn after_step(&mut self, now: Now<I>) {
         self.last_step = Some(now);
+        if self.cache.take_origins_changed() {
+            self.relays_dirty = true;
+        }
+        if self.relays_rebuild_at().is_some_and(|at| now.mono >= at)
+            || (self.relays_dirty && self.relays_rebuilt_at.is_none())
+        {
+            self.advert_relays = Arc::new(self.cache.relay_origins());
+            self.relays_dirty = false;
+            self.relays_rebuilt_at = Some(now.mono);
+            self.status_changed = true;
+        }
         if self
             .cache
             .earliest_expiry_ms()
@@ -1053,9 +1115,9 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
     }
 
     /// Cache an advert a relay delivered, if it passes the ingest checks,
-    /// then prune. A forged advert is counted; any other refusal is
-    /// silent.
-    fn relay_event(&mut self, _relay: RelayUrl, event: Box<Event>, now: Now<I>) {
+    /// and record `relay` as one of its relays of origin, then prune. A
+    /// forged advert is counted; any other refusal is silent.
+    fn relay_event(&mut self, relay: RelayUrl, event: Box<Event>, now: Now<I>) {
         if event.kind != Kind::Custom(ADVERT_KIND) {
             return;
         }
@@ -1069,6 +1131,16 @@ impl<I: Instant, E: EntropySource> Rendezvous<I, E> {
                     checked.valid_until_ms,
                     now.unix_ms,
                 );
+                if matches!(
+                    admission,
+                    AdvertAdmission::Admitted | AdvertAdmission::Updated
+                ) {
+                    self.cache.note_relay(
+                        &checked.author_npub,
+                        &relay_label(relay.as_str()),
+                        now.unix_ms,
+                    );
+                }
                 match admission {
                     AdvertAdmission::Admitted | AdvertAdmission::Updated
                         if checked.author_npub != self.npub =>
