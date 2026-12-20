@@ -27,6 +27,7 @@ use super::inbound::rebuild;
 use super::link::{
     Attach, Datagram, Deliver, Feeds, FromMesh, IPV6_PORT, Learned, MeshLink, PeerKey, Refusal,
 };
+use super::mss::Remote;
 use super::outbound::{Host, Owed, answer, outbound};
 use super::status::{Responder, Shown, StatusSource, serve};
 use super::tun::{
@@ -151,6 +152,11 @@ pub(crate) struct Handles {
     /// down it at teardown. Set only while a system TUN is up; an app-owned
     /// TUN leaves it unset.
     tun_name: Option<String>,
+    /// Whether the TUN is one the embedder owns, installed by
+    /// [`Self::install_app_tun`]. Such a TUN has no reader or writer
+    /// thread, so the TCP MSS clamp those threads apply is applied here
+    /// instead, to the packets the embedder sends and the ones it is handed.
+    app_owned: bool,
     /// TUN packet sender channel.
     tun_tx: Option<TunTx>,
     /// Receiver of the packets an embedder that owns the TUN sends.
@@ -228,6 +234,7 @@ impl Handles {
             link_task: None,
             attached: false,
             tun_name: None,
+            app_owned: false,
             tun_tx: None,
             tun_outbound_rx: None,
             tun_reader_handle: None,
@@ -355,8 +362,13 @@ impl Handles {
 
     /// Run the host half for one packet an embedder that owns the TUN sent:
     /// answer it here, or return the datagram for the node.
-    pub(crate) fn outbound(&mut self, packet: &[u8]) -> Option<Datagram> {
+    ///
+    /// A SYN-flagged TCP segment is clamped first, by the ceiling for its
+    /// destination, as the system TUN reader clamps one.
+    pub(crate) fn outbound(&mut self, packet: &mut [u8]) -> Option<Datagram> {
         self.catch_up();
+        self.mesh.clamp(packet, Remote::Destination);
+        let packet = &*packet;
         match outbound(packet, &self.mesh, self.our_addr) {
             Host::Mesh(datagram) => return Some(datagram),
             Host::Unreachable(response) => self.reply(response),
@@ -409,9 +421,15 @@ impl Handles {
     /// queue it, dropping it if the host has left no room.
     pub(crate) fn deliver(&mut self, deliver: Deliver) -> Delivery {
         let source = self.source(&deliver.peer);
-        let Some(packet) = rebuild(deliver, source, self.our_addr.octets()) else {
+        let Some(mut packet) = rebuild(deliver, source, self.our_addr.octets()) else {
             return Delivery::Malformed;
         };
+        // A system TUN's writer thread clamps on its way to the device; a
+        // TUN the embedder owns has no writer, so clamp here, by the ceiling
+        // for the flow's far end, the packet's source.
+        if self.app_owned {
+            self.mesh.clamp(&mut packet, Remote::Source);
+        }
         match &self.tun_tx {
             Some(tun_tx) => match tun_tx.send(packet) {
                 Ok(()) => Delivery::Delivered,
@@ -588,6 +606,7 @@ impl Handles {
         let (tun_tx, tun_rx) = TunTx::bounded(self.settings.host_channel);
         self.tun_tx = Some(tun_tx);
         self.tun_outbound_rx = Some(outbound_rx);
+        self.app_owned = true;
         self.tun_state = TunState::Active;
         self.publish();
         (outbound_tx, tun_rx)

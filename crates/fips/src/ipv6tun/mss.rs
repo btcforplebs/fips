@@ -39,8 +39,10 @@ pub type MssCeiling = Arc<std::sync::atomic::AtomicU16>;
 
 /// Compute the effective TCP MSS ceiling for a packet given its peer
 /// address bytes (a 16-byte IPv6 destination on outbound, source on
-/// inbound). Returns `min(global_max_mss, learned_path_max_mss)` when
-/// the per-destination path MTU is known via discovery; otherwise
+/// inbound). Returns `min(global_max_mss, learned_path_max_mss,
+/// ipv6_minimum_safe_max_mss)` when the per-destination path MTU is known
+/// via discovery (a learned value only tightens; see [`flow_ceiling`]);
+/// otherwise
 /// returns `min(global_max_mss, ipv6_minimum_safe_max_mss)`, the
 /// conservative IPv6-minimum-derived ceiling.
 ///
@@ -57,8 +59,9 @@ pub type MssCeiling = Arc<std::sync::atomic::AtomicU16>;
 /// RFC 8200 mandates every IPv6 path accepts at least 1280-byte
 /// packets, so a SYN clamped to the IPv6-minimum-derived MSS fits
 /// any compliant path. Subsequent flows pick up the actual learned
-/// per-destination value, which can be larger (when path supports
-/// it) or smaller (when path is observed-tighter than the IPv6 min).
+/// per-destination value when it is smaller (a path observed tighter
+/// than the IPv6 minimum); a larger one is not used, since nothing has
+/// measured the underlay that would have to carry it.
 ///
 /// The node reports each learned path as a payload limit; the shim turns it
 /// into an IPv6 MTU, and the 40-byte IPv6 and 20-byte TCP headers come off
@@ -137,9 +140,10 @@ pub(crate) fn per_flow_max_mss(
 
 /// The TCP MSS ceiling for a flow under the node-wide ceiling `global`, given
 /// the payload limit of the stored path to its far end, or `None` when
-/// nothing is stored: `min(global, tcp_mss(payload_limit))`, or the
-/// conservative `min(global, mss_ceiling(1280))` when nothing is stored or
-/// the stored limit leaves no room for one TCP payload byte.
+/// nothing is stored: `min(global, mss_ceiling(1280), tcp_mss(payload_limit))`,
+/// or the conservative `min(global, mss_ceiling(1280))` when nothing is
+/// stored or the stored limit leaves no room for one TCP payload byte. A
+/// stored limit only ever tightens the conservative ceiling (see the body).
 ///
 /// The system TUN reader's clamp ([`per_flow_max_mss`]) and the node's
 /// re-clamp of a held SYN at release both take their ceiling from here, so
@@ -176,7 +180,15 @@ pub(crate) fn flow_ceiling(payload_limit: Option<u16>, global: u16) -> u16 {
     if path_max_mss == 0 {
         return empty_lookup_ceiling;
     }
-    std::cmp::min(global, path_max_mss)
+    // A stored value can tighten the ceiling but never raise it past the
+    // IPv6-minimum one. Every stored value comes from configured transport
+    // MTUs and `MtuExceeded` from forwarders; nothing measures the underlay
+    // a UDP link actually crosses. A cellular path that carries ~1300-byte
+    // datagrams while the link is configured at 1400 drops every larger
+    // segment silently, with no forwarder to report it, and the flow opens
+    // and then stalls. Until a link's underlay is probed, the IPv6-minimum
+    // ceiling is the largest any flow is known to fit.
+    std::cmp::min(empty_lookup_ceiling, path_max_mss)
 }
 
 /// Which address of a packet names the far end of its flow: the source of a

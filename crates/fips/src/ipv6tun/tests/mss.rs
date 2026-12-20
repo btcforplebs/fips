@@ -69,18 +69,23 @@ fn per_flow_keeps_global_when_path_mtu_larger() {
 }
 
 #[test]
-fn per_flow_learned_value_overrides_conservative_ceiling() {
-    // When discovery has learned a per-destination value LARGER than
-    // the conservative 1143 ceiling, the learned value (capped by
-    // the global ceiling) wins. The conservative ceiling is only the
-    // empty-lookup fallback; once an entry exists, the actual
-    // learned value governs.
-    let lookup = empty_lookup();
-    let addr = fips_addr_with_node_byte(0x42);
-    lookup.write().unwrap().insert(addr, held(1452));
-    // global=1360, path_max = 1452-77-60 = 1315; min(1360, 1315) = 1315.
-    // 1315 > 1143, so the conservative ceiling did NOT clamp here.
-    assert_eq!(per_flow_max_mss(&lookup, addr.as_bytes(), 1360), 1315);
+fn per_flow_learned_value_above_conservative_ceiling_does_not_raise_it() {
+    // A learned per-destination value LARGER than the conservative 1143
+    // ceiling is not used: stored values come from configured transport
+    // MTUs, not from the underlay, which nothing measures. The 5G case
+    // that wedged a phone: UDP configured at 1400 (IPv6 MTU 1323, MSS
+    // 1263) on a carrier path that drops every packet over 1203 bytes.
+    let want = [(1452u16, 1143u16), (1400, 1143), (1357, 1143)];
+    let got: Vec<(u16, u16)> = want
+        .iter()
+        .map(|&(stored, _)| {
+            let lookup = empty_lookup();
+            let addr = fips_addr_with_node_byte(0x42);
+            lookup.write().unwrap().insert(addr, held(stored));
+            (stored, per_flow_max_mss(&lookup, addr.as_bytes(), 1360))
+        })
+        .collect();
+    assert_eq!(got, want.to_vec());
 }
 
 #[test]
@@ -180,9 +185,10 @@ fn per_flow_independent_per_destination() {
     let a = fips_addr_with_node_byte(0x10);
     let b = fips_addr_with_node_byte(0x20);
     lookup.write().unwrap().insert(a, held(1280));
-    lookup.write().unwrap().insert(b, held(1452));
+    lookup.write().unwrap().insert(b, held(1200));
     assert_eq!(per_flow_max_mss(&lookup, a.as_bytes(), 1360), 1143);
-    assert_eq!(per_flow_max_mss(&lookup, b.as_bytes(), 1360), 1315);
+    // 1200 - 77 - 60 = 1063.
+    assert_eq!(per_flow_max_mss(&lookup, b.as_bytes(), 1360), 1063);
 }
 
 /// A fallback the per-destination clamp takes is traced under the MSS

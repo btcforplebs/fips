@@ -397,7 +397,7 @@ impl Node {
     /// published, as the next tick would, so a packet to a destination the
     /// adapter cannot name is judged by the limit the node carries now.
     #[cfg(test)]
-    pub(in crate::node) async fn handle_tun_outbound(&mut self, ipv6_packet: Vec<u8>) {
+    pub(in crate::node) async fn handle_tun_outbound(&mut self, mut ipv6_packet: Vec<u8>) {
         if !self.supervisor.ipv6tun.is_attached() {
             self.attach_with(Attach {
                 port: Some(link::IPV6_PORT),
@@ -408,7 +408,7 @@ impl Node {
             });
         }
         self.publish_mtu();
-        if let Some(datagram) = self.supervisor.ipv6tun.outbound(&ipv6_packet) {
+        if let Some(datagram) = self.supervisor.ipv6tun.outbound(&mut ipv6_packet) {
             self.handle_datagram(datagram).await;
         }
     }

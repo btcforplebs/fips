@@ -962,7 +962,7 @@ async fn a_datagram_from_the_system_tun_reader_to_a_name_just_resolved_is_held_e
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&host_packet(&node, peer.address(), 80))
+        .outbound(&mut host_packet(&node, peer.address(), 80))
         .expect("the adapter names the key the responder recorded");
     let datagrams = node.supervisor.ipv6tun.datagram_sender().expect("attached");
     datagrams.send(datagram).await.unwrap();
@@ -1018,9 +1018,9 @@ async fn a_packet_sent_once_the_adapter_has_applied_a_new_key_is_forwarded() {
     // route itself: the one channel hop a new key takes to reach it.
     let (mut node, rx) = fed_node(identity_config(100));
     let dest = Identity::generate();
-    let packet = host_packet(&node, dest.address(), 80);
+    let mut packet = host_packet(&node, dest.address(), 80);
     assert!(
-        node.supervisor.ipv6tun.outbound(&packet).is_none(),
+        node.supervisor.ipv6tun.outbound(&mut packet).is_none(),
         "unknown to the adapter: answered there"
     );
     assert_eq!(super::discovery::drain_tun(&rx).len(), 1);
@@ -1078,7 +1078,7 @@ async fn a_lower_limit_the_adapter_has_not_applied_is_enforced_by_the_node_at_th
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&packet)
+        .outbound(&mut packet.clone())
         .expect("the adapter lets it through");
     node.handle_datagram(datagram).await;
     assert_eq!(
@@ -1111,15 +1111,15 @@ async fn a_lower_limit_the_adapter_has_not_applied_answers_an_unknown_destinatio
         "precondition: stale"
     );
     let stranger = Identity::generate();
-    let packet = host_packet(&node, stranger.address(), usize::from(live) + 1);
+    let mut packet = host_packet(&node, stranger.address(), usize::from(live) + 1);
 
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(node.supervisor.ipv6tun.outbound(&mut packet).is_none());
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 1, "Destination Unreachable");
 
     node.publish_mtu();
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(node.supervisor.ipv6tun.outbound(&mut packet).is_none());
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 2, "Packet Too Big once the adapter has it");
@@ -1147,7 +1147,7 @@ async fn a_higher_limit_the_adapter_has_not_applied_is_used_for_a_destination_it
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&packet)
+        .outbound(&mut packet.clone())
         .expect("sent to the node");
     node.handle_datagram(datagram).await;
     assert!(super::discovery::drain_tun(&rx).is_empty(), "not refused");
@@ -1168,9 +1168,9 @@ async fn a_higher_limit_the_adapter_has_not_applied_answers_an_unknown_destinati
     let stale = node.supervisor.ipv6tun.mesh().ipv6_mtu();
     assert!(node.effective_ipv6_mtu() > stale, "precondition: stale");
     let stranger = Identity::generate();
-    let packet = host_packet(&node, stranger.address(), usize::from(stale) + 1);
+    let mut packet = host_packet(&node, stranger.address(), usize::from(stale) + 1);
 
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(node.supervisor.ipv6tun.outbound(&mut packet).is_none());
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 2, "Packet Too Big");
@@ -1180,7 +1180,7 @@ async fn a_higher_limit_the_adapter_has_not_applied_answers_an_unknown_destinati
     );
 
     node.publish_mtu();
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(node.supervisor.ipv6tun.outbound(&mut packet).is_none());
     assert_eq!(
         super::discovery::drain_tun(&rx)[0][40],
         1,

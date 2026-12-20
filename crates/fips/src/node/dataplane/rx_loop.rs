@@ -534,15 +534,15 @@ impl Node {
                     }
                     handled += 1 + drained;
                 }
-                Some(ipv6_packet) = tun_outbound_rx.recv() => {
+                Some(mut ipv6_packet) = tun_outbound_rx.recv() => {
                     self.register_waiting(&mut learned_rx);
-                    self.handle_app(&ipv6_packet).await;
+                    self.handle_app(&mut ipv6_packet).await;
                     let mut drained = 0;
                     while drained < 256 {
                         match tun_outbound_rx.try_recv() {
-                            Ok(p) => {
+                            Ok(mut p) => {
                                 self.register_waiting(&mut learned_rx);
-                                self.handle_app(&p).await;
+                                self.handle_app(&mut p).await;
                                 drained += 1;
                             }
                             Err(_) => break,
@@ -1024,7 +1024,7 @@ impl Node {
 impl Node {
     /// Run the IPv6 adapter's host half for one packet an embedder that
     /// owns the TUN sent, and handle the datagram it produces.
-    async fn handle_app(&mut self, packet: &[u8]) {
+    async fn handle_app(&mut self, packet: &mut [u8]) {
         if let Some(datagram) = self.supervisor.ipv6tun.outbound(packet) {
             self.handle_datagram(datagram).await;
         }

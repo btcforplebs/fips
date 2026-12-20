@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 
 use super::link::{FromMesh, Learned, PeerKey};
-use super::mss::{IPV6_MIN_MTU, MssCeiling};
+use super::mss::{IPV6_MIN_MTU, MssCeiling, Remote, clamp};
 use super::mtu::{ipv6_mtu, tcp_mss};
 use crate::proto::framing::payload_limit;
 use fips_core::identity::Ipv6Address;
@@ -228,6 +228,20 @@ impl MeshState {
     /// The shared per-peer limits, for the TUN threads.
     pub(crate) fn paths(&self) -> PathMtuReplica {
         self.paths.clone()
+    }
+
+    /// Clamp the MSS of a SYN-flagged TCP segment in `packet` by the
+    /// ceiling and per-peer limits last applied, as the TUN threads do, with
+    /// the far end of the flow at `remote`. For a TUN the embedder owns,
+    /// which has no TUN threads. Returns the ceiling applied when the
+    /// segment was clamped.
+    pub(crate) fn clamp(&self, packet: &mut [u8], remote: Remote) -> Option<u16> {
+        clamp(
+            packet,
+            self.ceiling.load(Ordering::Relaxed),
+            &self.paths,
+            remote,
+        )
     }
 }
 

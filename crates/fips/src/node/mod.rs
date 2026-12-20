@@ -4447,10 +4447,12 @@ impl Node {
     /// With this set, [`Self::start`] skips system-TUN creation (it gates on
     /// `tun_tx` being unset). Packets pushed into `app_outbound_tx` bypass the
     /// system-TUN reader's `handle_tun_packet`, so FIPS does not filter them by
-    /// the `fd00::/8` prefix, and of the TCP MSS clamps only one applies: any
-    /// SYN-flagged segment (a SYN or a SYN-ACK) held until its session is
-    /// established is clamped when it is released, as on a system TUN. No
-    /// other SYN-flagged segment is clamped, in either direction. FIPS does
+    /// the `fd00::/8` prefix. The TCP MSS clamps still apply, in both
+    /// directions, by the same per-flow ceiling as on a system TUN: a
+    /// SYN-flagged segment (a SYN or a SYN-ACK) pushed into `app_outbound_tx`
+    /// is clamped for its destination, one queued on `app_inbound_rx` for its
+    /// source, and one held until its session is established is clamped again
+    /// when it is released. The embedder need not clamp. FIPS does
     /// not refuse an off-mesh destination up front either: it looks up bytes 1
     /// to 15 of any destination in the identity cache and, on a miss, answers
     /// with ICMPv6 Destination Unreachable on `app_inbound_rx`, sourced from the
@@ -4460,8 +4462,7 @@ impl Node {
     /// own mesh address is not forwarded: it is answered with Destination
     /// Unreachable code 5 (source address failed ingress/egress policy). The
     /// embedder should push only `fd00::/8`-destined IPv6 packets sent from
-    /// the node's mesh address, expect ICMPv6 errors on `app_inbound_rx`, and
-    /// clamp TCP MSS on SYN-flagged segments in both directions.
+    /// the node's mesh address, and expect ICMPv6 errors on `app_inbound_rx`.
     ///
     /// `app_inbound_rx` holds at most `node.buffers.host_channel` packets. The
     /// node never waits for the app: a packet that finds the queue full is

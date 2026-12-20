@@ -11871,11 +11871,10 @@ async fn test_a_chain_of_default_udp_mtu_nodes_delivers_1280_byte_ipv6_packets_e
 /// is sent as two IPv6 fragments that fit the path, and the destination host
 /// reassembles them; before ingress fragmentation each was answered with a
 /// Packet Too Big reporting 1203, which a host ignores (RFC 8201). The TCP
-/// clamp shows which flows the first loss reaches: a cold destination clamps
-/// to 1143 and its segments fit the forwarder; one whose path MTU was learned
-/// at 1357 over an all-default path clamps to 1220, so a flow opened before
-/// the path changed loses its first 1280-byte segment there and has the rest
-/// fragmented, while flows opened after the `MtuExceeded` clamp to 1143.
+/// clamp is 1143 throughout, so no TCP segment is ever over 1203 bytes and
+/// none is lost at the forwarder: a cold destination clamps to 1143, and so
+/// does one whose path MTU was learned at 1357 over an all-default path,
+/// since a learned path only ever tightens the IPv6-minimum ceiling.
 #[tokio::test]
 async fn a_default_node_behind_a_1280_byte_forwarder_loses_the_first_1280_byte_packet_and_fragments_the_rest()
  {
@@ -11903,14 +11902,7 @@ async fn a_default_node_behind_a_1280_byte_forwarder_loses_the_first_1280_byte_p
         }
 
         let (before, rounds) = send_rounds(&mut nodes, 3).await;
-        let expected_before = match learned {
-            None => 1143,
-            Some(_) => 1220,
-        };
-        assert_eq!(
-            before, expected_before,
-            "TCP clamp before, learned {learned:?}"
-        );
+        assert_eq!(before, 1143, "TCP clamp before, learned {learned:?}");
         assert_eq!(
             rounds[0],
             Round {

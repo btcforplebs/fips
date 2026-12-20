@@ -320,7 +320,7 @@ fn repeated_packet_too_big_on_the_app_owned_path_is_answered_for_the_burst_and_n
     handles.install_sender(tun_tx);
     let over = bare(us, any_key().address().to_ipv6(), 1400);
     for _ in 0..=PACKET_TOO_BIG_BURST {
-        assert!(handles.outbound(&over).is_none());
+        assert!(handles.outbound(&mut over.clone()).is_none());
     }
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
     assert_eq!(
@@ -366,7 +366,7 @@ fn a_flood_of_undeliverable_packets_on_the_app_owned_path_draws_the_burst_and_at
     let (mut handles, rx, made) = queued(us);
     let sent = bare(us, any_key().address().to_ipv6(), 80);
     for _ in 0..100 {
-        assert!(handles.outbound(&sent).is_none());
+        assert!(handles.outbound(&mut sent.clone()).is_none());
     }
     let ceiling = unreachable_ceiling(made.elapsed());
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
@@ -422,7 +422,7 @@ fn the_tun_reader_and_the_handles_draw_on_one_destination_unreachable_bucket() {
         }
     }
     let sent = bare(us, any_key().address().to_ipv6(), 80);
-    assert!(handles.outbound(&sent).is_none());
+    assert!(handles.outbound(&mut sent.clone()).is_none());
     assert_eq!(
         rx.try_iter().count(),
         0,
@@ -444,7 +444,10 @@ fn a_flood_from_a_foreign_source_on_the_app_owned_path_draws_the_burst_and_no_mo
         80,
     );
     for _ in 0..100 {
-        assert!(handles.outbound(&sent).is_none(), "not forwarded");
+        assert!(
+            handles.outbound(&mut sent.clone()).is_none(),
+            "not forwarded"
+        );
     }
     let ceiling = unreachable_ceiling(made.elapsed());
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
@@ -475,8 +478,8 @@ fn back_to_back_oversized_packets_from_one_source_on_the_app_owned_path_each_dra
         let mut handles = Handles::new(us, Settings::with_tun(true));
         let (tun_tx, rx) = crate::ipv6tun::tun::TunTx::bounded(8);
         handles.install_sender(tun_tx);
-        assert!(handles.outbound(&bare(us, first, 1400)).is_none());
-        assert!(handles.outbound(&bare(us, second, 1400)).is_none());
+        assert!(handles.outbound(&mut bare(us, first, 1400)).is_none());
+        assert!(handles.outbound(&mut bare(us, second, 1400)).is_none());
         let answers: Vec<Vec<u8>> = rx.try_iter().collect();
         assert!(answers.iter().all(|a| a[40] == 2), "{what}: ICMPv6 type 2");
         counts.push((what, answers.len()));
@@ -573,4 +576,209 @@ fn alternating_deliveries_from_a_held_and_an_unheld_peer_each_carry_their_own_so
             "a datagram from {peer:?} carries its own address as source"
         );
     }
+}
+
+/// A TCP segment from `src` to `dst` with `flags` and one MSS option of
+/// `mss`: a 40-byte IPv6 header and a 24-byte TCP header, checksum valid.
+fn tcp_with_mss(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, flags: u8, mss: u16) -> Vec<u8> {
+    let mut packet = vec![0u8; 64];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&24u16.to_be_bytes());
+    packet[6] = 6;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.octets());
+    packet[24..40].copy_from_slice(&dst.octets());
+    packet[40..42].copy_from_slice(&50123u16.to_be_bytes());
+    packet[42..44].copy_from_slice(&443u16.to_be_bytes());
+    packet[52] = 6 << 4;
+    packet[53] = flags;
+    packet[54..56].copy_from_slice(&65535u16.to_be_bytes());
+    packet[60] = 2;
+    packet[61] = 4;
+    packet[62..64].copy_from_slice(&mss.to_be_bytes());
+    crate::ipv6tun::tcp_mss::recalculate_l4_checksum(&mut packet);
+    packet
+}
+
+const SYN: u8 = 0x02;
+const SYN_ACK: u8 = 0x12;
+
+/// The MSS option of a packet [`tcp_with_mss`] built.
+fn mss_of(packet: &[u8]) -> u16 {
+    u16::from_be_bytes([packet[62], packet[63]])
+}
+
+/// Whether `packet`'s TCP checksum is the one a full recompute gives.
+fn checksum_holds(packet: &[u8]) -> bool {
+    let mut again = packet.to_vec();
+    crate::ipv6tun::tcp_mss::recalculate_l4_checksum(&mut again);
+    again == packet
+}
+
+/// Handles with a TUN the embedder owns, a node-wide ceiling of 1263 (UDP
+/// configured at 1400, IPv6 MTU 1323) and a path to `far` stored at that
+/// same 1400: the phone that stalled on 5G, where nothing over 1203 bytes
+/// arrived. Returns the handles, our address and the host's receiver.
+fn app_owned_on_5g(
+    far: &PeerKey,
+) -> (
+    Handles,
+    std::net::Ipv6Addr,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let us: std::net::Ipv6Addr = "fd00::1".parse().unwrap();
+    let mut handles = Handles::new(us, Settings::with_tun(true));
+    let (_to_mesh, from_mesh) = handles.install_app_tun();
+    handles
+        .mesh
+        .ceiling()
+        .store(1263, std::sync::atomic::Ordering::Relaxed);
+    handles
+        .mesh
+        .paths()
+        .write()
+        .unwrap()
+        .insert(far.address(), crate::node::path_mtu::payload_limit(1400));
+    (handles, us, from_mesh)
+}
+
+/// The phone's SYN into the mesh on a TUN it owns is clamped to the
+/// IPv6-minimum ceiling (1143: a 1203-byte packet), not to the 1263 its
+/// configured link and stored path would allow, and its checksum still
+/// holds.
+#[test]
+fn a_syn_from_an_app_owned_tun_is_clamped_to_1143_even_when_the_stored_path_is_larger() {
+    let far = any_key();
+    let (mut handles, us, _from_mesh) = app_owned_on_5g(&far);
+    let mut packet = tcp_with_mss(us, far.address().to_ipv6(), SYN, 1460);
+
+    handles.outbound(&mut packet);
+
+    assert_eq!(mss_of(&packet), 1143);
+    assert!(
+        checksum_holds(&packet),
+        "the clamp keeps the checksum valid"
+    );
+}
+
+/// A SYN-ACK from the mesh to a TUN the embedder owns is clamped to 1143 on
+/// its way to the host, so the host never sends the far end segments the
+/// path cannot carry, with its checksum intact.
+#[test]
+fn a_syn_ack_delivered_to_an_app_owned_tun_is_clamped_to_1143() {
+    use crate::ipv6tun::ipv6_shim::compress_ipv6;
+    use crate::ipv6tun::lifecycle::Delivery;
+    use crate::ipv6tun::link::Deliver;
+
+    let far = any_key();
+    let (mut handles, us, from_mesh) = app_owned_on_5g(&far);
+    let sent = tcp_with_mss(far.address().to_ipv6(), us, SYN_ACK, 1460);
+    let delivery = handles.deliver(Deliver {
+        peer: far,
+        payload: compress_ipv6(&sent).unwrap(),
+        ce: false,
+    });
+
+    assert_eq!(delivery, Delivery::Delivered);
+    let packet = from_mesh.try_recv().expect("the packet reached the host");
+    assert_eq!(mss_of(&packet), 1143);
+    assert!(
+        checksum_holds(&packet),
+        "the clamp keeps the checksum valid"
+    );
+}
+
+/// An MSS already at or under the ceiling is left as it is in both
+/// directions.
+#[test]
+fn a_lower_mss_on_an_app_owned_tun_is_left_alone_both_ways() {
+    use crate::ipv6tun::ipv6_shim::compress_ipv6;
+    use crate::ipv6tun::link::Deliver;
+
+    let far = any_key();
+    let (mut handles, us, from_mesh) = app_owned_on_5g(&far);
+    for mss in [1143u16, 1100, 536] {
+        let mut out = tcp_with_mss(us, far.address().to_ipv6(), SYN, mss);
+        let before = out.clone();
+        handles.outbound(&mut out);
+        assert_eq!(out, before, "outbound SYN at {mss} untouched");
+        // No key names `far`, so the SYN is answered with Destination
+        // Unreachable toward the host; clear it before the delivery.
+        while from_mesh.try_recv().is_ok() {}
+
+        let sent = tcp_with_mss(far.address().to_ipv6(), us, SYN_ACK, mss);
+        handles.deliver(Deliver {
+            peer: far,
+            payload: compress_ipv6(&sent).unwrap(),
+            ce: false,
+        });
+        let packet = from_mesh.try_recv().expect("the packet reached the host");
+        assert_eq!(packet, sent, "inbound SYN-ACK at {mss} untouched");
+    }
+}
+
+/// A segment that is not SYN-flagged is not clamped, whatever its MSS bytes.
+#[test]
+fn a_segment_without_syn_on_an_app_owned_tun_is_not_clamped() {
+    let far = any_key();
+    let (mut handles, us, _from_mesh) = app_owned_on_5g(&far);
+    let mut packet = tcp_with_mss(us, far.address().to_ipv6(), 0x10, 1460);
+    let before = packet.clone();
+
+    handles.outbound(&mut packet);
+
+    assert_eq!(packet, before);
+}
+
+/// An IPv4 SYN pushed into an app-owned TUN (the mesh is IPv6 only, so it is
+/// dropped) is not rewritten by the clamp on its way to being dropped.
+#[test]
+fn an_ipv4_syn_on_an_app_owned_tun_is_left_unmodified() {
+    let far = any_key();
+    let (mut handles, _us, from_mesh) = app_owned_on_5g(&far);
+    // 20-byte IPv4 header, then a 24-byte TCP SYN with MSS 1460.
+    let mut packet = vec![0u8; 44];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&44u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    packet[32] = 6 << 4;
+    packet[33] = SYN;
+    packet[40] = 2;
+    packet[41] = 4;
+    packet[42..44].copy_from_slice(&1460u16.to_be_bytes());
+    let before = packet.clone();
+
+    assert!(handles.outbound(&mut packet).is_none(), "not forwarded");
+
+    assert_eq!(packet, before);
+    assert!(
+        from_mesh.try_recv().is_err(),
+        "nothing answered toward the host"
+    );
+}
+
+/// With a system TUN its writer thread clamps toward the host, so the
+/// handles leave a delivered SYN-ACK alone: one clamp, not two.
+#[test]
+fn a_syn_ack_delivered_toward_a_system_tun_writer_is_left_for_the_writer() {
+    use crate::ipv6tun::ipv6_shim::compress_ipv6;
+    use crate::ipv6tun::link::Deliver;
+
+    let us: std::net::Ipv6Addr = "fd00::1".parse().unwrap();
+    let far = any_key();
+    let mut handles = Handles::new(us, Settings::with_tun(true));
+    let (tun_tx, rx) = crate::ipv6tun::tun::TunTx::bounded(8);
+    handles.install_sender(tun_tx);
+    let sent = tcp_with_mss(far.address().to_ipv6(), us, SYN_ACK, 1460);
+    handles.deliver(Deliver {
+        peer: far,
+        payload: compress_ipv6(&sent).unwrap(),
+        ce: false,
+    });
+
+    let packet = rx.try_recv().expect("the packet reached the writer");
+    assert_eq!(mss_of(&packet), 1460);
 }
