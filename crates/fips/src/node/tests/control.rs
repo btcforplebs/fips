@@ -1491,3 +1491,84 @@ async fn an_embedded_control_channel_reaches_the_running_loop_without_a_socket()
     }
     node.stop().await.unwrap();
 }
+
+/// The `nostr_traversal.advert_relays` a `show_peers` response gives the
+/// peer `npub`, as
+/// (relay, has a time) pairs.
+fn advert_relays_of(peers: &serde_json::Value, npub: &str) -> Vec<(String, bool)> {
+    peers["peers"]
+        .as_array()
+        .expect("show_peers returns a peers array")
+        .iter()
+        .find(|row| row["npub"] == npub)
+        .expect("show_peers lists the peer")["nostr_traversal"]["advert_relays"]
+        .as_array()
+        .expect("advert_relays is always an array")
+        .iter()
+        .map(|r| {
+            (
+                r["relay"].as_str().expect("relay").to_string(),
+                r["seen_at_ms"].as_u64().is_some_and(|t| t > 0),
+            )
+        })
+        .collect()
+}
+
+/// A linked peer's advert delivered by two relays is listed in `show_peers`
+/// with both relays of origin, newest first, on the on-loop render and the
+/// snapshot render; a peer whose advert no relay delivered has an empty list.
+#[tokio::test]
+async fn show_peers_lists_the_relays_a_peers_advert_came_from() {
+    use crate::nostr::{NostrRendezvous, OverlayEndpointAdvert, OverlayTransportKind};
+    use std::sync::Arc;
+
+    let mut node = make_node();
+    let author = Identity::generate();
+    let link_id = LinkId::new(1);
+    let our_index = fips_core::proto::rekey::allocate(&mut node.index_allocator).unwrap();
+    let peer = seed_completed_connection_from(&mut node, link_id, &author, 1000, |seed| {
+        seed.with_our_index(our_index)
+            .with_their_index(SessionIndex::new(42))
+            .with_transport_id(TransportId::new(1))
+            .with_source_addr(TransportAddr::from_string("127.0.0.1:5000"))
+    });
+    node.install_handshake(link_id, peer, 2000).unwrap();
+    let quiet = insert_peer_last_seen_at(&mut node, 2, Node::now_ms());
+
+    let engine = Arc::new(NostrRendezvous::new_for_test());
+    let endpoint = OverlayEndpointAdvert {
+        transport: OverlayTransportKind::Udp,
+        addr: "8.8.8.8:443".to_string(),
+    };
+    engine
+        .deliver_advert_for_test("wss://one.example", &author, endpoint.clone())
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    engine
+        .deliver_advert_for_test("wss://two.example", &author, endpoint)
+        .await;
+    assert!(
+        engine
+            .cached_created_at_for_test(&peer.npub())
+            .await
+            .is_some(),
+        "the advert is cached"
+    );
+    node.supervisor.nostr_rendezvous.set_engine(engine);
+
+    let npub = peer.npub();
+    let quiet_npub = node.get_peer(&quiet).expect("second peer").npub();
+    for (render, peers) in show_peers_both_renders(&mut node) {
+        let relays = advert_relays_of(&peers, &npub);
+        assert_eq!(
+            relays.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+            vec!["wss://two.example", "wss://one.example"],
+            "{render} render: both relays, newest first"
+        );
+        assert!(relays.iter().all(|(_, timed)| *timed), "{render} render");
+        assert!(
+            advert_relays_of(&peers, &quiet_npub).is_empty(),
+            "{render} render: no relay delivered this peer's advert"
+        );
+    }
+}
