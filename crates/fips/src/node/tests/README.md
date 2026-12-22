@@ -148,7 +148,8 @@ it holds the node to. In outline:
   `bloom_echo.rs`,
   `bloom_hold.rs`, `bloom_mtu.rs`, `bloom_pacing.rs`, `bloom_poison.rs`,
   `bloom_send.rs`, `routing.rs`, `forwarding.rs`, `coord_forgery.rs`,
-  `coord_ttl_floor.rs`, `discovery.rs`, `lookup_echo.rs` and
+  `coord_ttl_floor.rs`, `discovery.rs`, `lookup_echo.rs`,
+  `stale_route.rs` (a sender reaching a destination that moved) and
   `route_clock.rs` (the routing tables and pending native flows against
   steps of the wall clock, and the Unix-millisecond times the control
   socket shows for them).
