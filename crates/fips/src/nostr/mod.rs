@@ -23,8 +23,8 @@ pub use classify::{classify_datagram, is_punch_packet};
 pub use driver::{AdvertTransportSnapshot, BootstrapPeer, MismatchEvidence, RendezvousDriver};
 pub use runtime::NostrRendezvous;
 pub use types::{
-    ADVERT_IDENTIFIER, ADVERT_KIND, ADVERT_VERSION, BootstrapError, BootstrapEvent,
-    CachedOverlayAdvert, FailureReply, NostrFailureDecision, NostrPeerFailureView,
+    ADVERT_IDENTIFIER, ADVERT_KIND, ADVERT_VERSION, AdvertRelaySeen, BootstrapError,
+    BootstrapEvent, CachedOverlayAdvert, FailureReply, NostrFailureDecision, NostrPeerFailureView,
     NostrRefetchOutcome, OverlayAdvert, OverlayEndpointAdvert, OverlayTransportKind,
     PROTOCOL_VERSION, PUNCH_ACK_MAGIC, PUNCH_MAGIC, PunchHint, PunchPacket, PunchPacketKind,
     SIGNAL_KIND, TraversalAddress, TraversalAnswer, TraversalOffer,
