@@ -254,6 +254,44 @@ pub(crate) async fn wait_until<F: FnMut() -> bool>(mut f: F, limit: std::time::D
     }
 }
 
+/// Undo `connect` on a UDP socket.
+#[cfg(unix)]
+pub(crate) fn disconnect_udp(socket: &std::net::UdpSocket) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: an all-zero sockaddr is valid, and its family is AF_UNSPEC.
+    let nowhere: libc::sockaddr = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open for the call, and `nowhere` is a live
+    // sockaddr of the stated size. The result is not read: macOS disconnects
+    // the socket and still answers EAFNOSUPPORT.
+    unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            &nowhere,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        );
+    }
+    assert!(socket.peer_addr().is_err(), "still connected");
+}
+
+/// A loopback UDP socket whose every receive fails at once and always will,
+/// as on one the system has closed under a sleeping app: its receiving side
+/// is shut down, so a receive returns with no datagram and no source. It can
+/// still send.
+#[cfg(unix)]
+pub(crate) fn dead_udp_socket() -> tokio::net::UdpSocket {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a loopback socket");
+    socket.set_nonblocking(true).unwrap();
+    // Only a connected socket can be shut down, and only an unconnected one
+    // can send to an address, so it is connected just for the shutdown.
+    socket.connect(socket.local_addr().unwrap()).unwrap();
+    socket2::SockRef::from(&socket)
+        .shutdown(std::net::Shutdown::Read)
+        .expect("shut the receiving side down");
+    disconnect_udp(&socket);
+    tokio::net::UdpSocket::from_std(socket).expect("register the socket")
+}
+
 /// A local TCP address whose SYNs go unanswered once filled.
 ///
 /// A listener with a backlog of one whose accept queue is filled: Linux,

@@ -16,7 +16,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -25,6 +24,7 @@ use tokio::time::Instant;
 
 use super::machine::rendezvous::{BindStage, Input, SocketId};
 use super::pump::{Inbox, Msg};
+use crate::utils::recv_pause::RecvPause;
 
 /// How many datagrams the sockets may have waiting for the pump.
 pub(super) const DATAGRAM_BACKLOG: usize = 1024;
@@ -40,14 +40,6 @@ const DATAGRAM_MAX: usize = 2048;
 /// over its life. The machine loses nothing it needs past that: a STUN wait
 /// or a punch attempt that hears of no failure ends at its own deadline.
 const MAX_REPORTS: usize = 32;
-
-/// How long a socket is left unread after a receive on it fails. Each
-/// failure straight after the last doubles it, up to `RECV_PAUSE_MAX`.
-const RECV_PAUSE: Duration = Duration::from_millis(10);
-
-/// The longest a failing socket is left unread, and so the most a failure
-/// that has passed can delay the peer's datagram.
-const RECV_PAUSE_MAX: Duration = Duration::from_millis(250);
 
 /// What hands a punched socket over, once the sends queued ahead of it
 /// have gone out.
@@ -170,37 +162,6 @@ pub(super) fn bind_on(
     Ok(socket)
 }
 
-/// When a socket whose receives fail is read again. A socket the system has
-/// closed under the process fails every receive at once and for good, so
-/// reading it in a loop would spin.
-struct RecvPause {
-    /// How long the next failure leaves the socket unread.
-    next: Duration,
-    /// When the socket may be read, or was last allowed to be.
-    until: Instant,
-}
-
-impl RecvPause {
-    fn new() -> Self {
-        Self {
-            next: RECV_PAUSE,
-            until: Instant::now(),
-        }
-    }
-
-    /// A receive failed. One that had waited first is a fresh failure, such
-    /// as an ICMP error answering a later datagram, and not the same one
-    /// again, so the pause starts over.
-    fn failed(&mut self) {
-        let now = Instant::now();
-        if now.duration_since(self.until) >= RECV_PAUSE {
-            self.next = RECV_PAUSE;
-        }
-        self.until = now + self.next;
-        self.next = (self.next * 2).min(RECV_PAUSE_MAX);
-    }
-}
-
 /// Read `udp`'s datagrams onto `datagrams` and carry out what arrives on
 /// `outgoing`, in order, until it hands the socket over, `outgoing` closes
 /// or the task is aborted. While receives fail it pauses between them.
@@ -213,19 +174,21 @@ async fn run(
 ) {
     let mut buf = vec![0u8; DATAGRAM_MAX];
     let mut pause = RecvPause::new();
-    let mut paused = false;
+    // Set while the socket is left unread: when to read it again.
+    let mut paused: Option<Instant> = None;
     let (mut recv_reports, mut send_reports) = (MAX_REPORTS, MAX_REPORTS);
     loop {
         tokio::select! {
-            () = tokio::time::sleep_until(pause.until), if paused => paused = false,
-            received = udp.recv_from(&mut buf), if !paused => match received {
+            () = tokio::time::sleep_until(paused.unwrap_or_else(Instant::now)), if paused.is_some() => {
+                paused = None;
+            }
+            received = udp.recv_from(&mut buf), if paused.is_none() => match received {
                 Ok((len, src)) => {
                     pause = RecvPause::new();
                     let _ = datagrams.try_send((socket, src, buf[..len].to_vec()));
                 }
                 Err(e) => {
-                    pause.failed();
-                    paused = true;
+                    paused = Some(pause.failed());
                     if recv_reports > 0 {
                         recv_reports -= 1;
                         let error = format!("{e:?}");

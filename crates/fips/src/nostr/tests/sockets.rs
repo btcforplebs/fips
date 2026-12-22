@@ -112,39 +112,6 @@ async fn a_send_queued_before_the_hand_over_goes_out_before_the_socket_is_handed
 #[cfg(unix)]
 const A_WHILE: Duration = Duration::from_millis(500);
 
-/// A loopback socket whose every receive fails at once and always will, as
-/// on one the system has closed under a sleeping app: its receiving side is
-/// shut down, so a receive returns with no datagram and no source. It can
-/// still send.
-#[cfg(unix)]
-fn dead_socket() -> UdpSocket {
-    use std::os::fd::AsRawFd;
-
-    let socket = bind_on("127.0.0.1:0".parse().unwrap())
-        .map_err(|(_, e)| e)
-        .expect("bind a loopback socket");
-    // Only a connected socket can be shut down, and only an unconnected one
-    // can send to an address, so it is connected just for the shutdown.
-    socket.connect(socket.local_addr().unwrap()).unwrap();
-    socket2::SockRef::from(&socket)
-        .shutdown(std::net::Shutdown::Read)
-        .expect("shut the receiving side down");
-    // SAFETY: an all-zero sockaddr is valid, and its family is AF_UNSPEC.
-    let nowhere: libc::sockaddr = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open for the call, and `nowhere` is a live
-    // sockaddr of the stated size. The result is not read: macOS disconnects
-    // the socket and still answers EAFNOSUPPORT.
-    unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            &nowhere,
-            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
-        );
-    }
-    assert!(socket.peer_addr().is_err(), "still connected");
-    UdpSocket::from_std(socket).expect("register the socket")
-}
-
 /// A socket that keeps failing is not read in a tight loop: with nobody
 /// reading the inbox, its reports stay few, and it still sends and is still
 /// handed over.
@@ -155,7 +122,13 @@ async fn a_socket_whose_receives_always_fail_does_not_fill_the_inbox() {
     let (inbox, mut rx) = mpsc::unbounded_channel();
     let (commands, outgoing) = mpsc::unbounded_channel();
     let socket = SocketId(1);
-    let task = tokio::spawn(run(socket, dead_socket(), outgoing, datagrams, inbox));
+    let task = tokio::spawn(run(
+        socket,
+        crate::testutil::dead_udp_socket(),
+        outgoing,
+        datagrams,
+        inbox,
+    ));
 
     tokio::time::sleep(A_WHILE).await;
 

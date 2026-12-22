@@ -26,6 +26,10 @@ items.
   produces and with reads that lost, zeroed or narrowed a decodable prefix.
   The prefix set itself is `fips-core`'s, and its tests are in
   `crates/fips-core/src/utils/tests/onlink.rs`.
+- `recv_pause.rs`: the pause a UDP receive loop takes after a failed
+  receive, on tokio's paused clock: it doubles from 10 ms to 250 ms while
+  failures follow straight on, and starts over at a failure the receive had
+  waited for. The loops that use it are tested where they live.
 - `sockbind.rs`: the `fips` group lookup that every Unix socket bind makes,
   run from many threads at once. On musl a lookup through libc's static
   buffers corrupts the heap under that load, so a regression there crashes the
