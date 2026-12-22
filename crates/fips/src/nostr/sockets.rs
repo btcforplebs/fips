@@ -7,7 +7,10 @@
 //! datagrams go to the pump on one bounded channel shared by every socket;
 //! when that channel is full a datagram is dropped, as a full kernel buffer
 //! drops one. A receive error, and a send that fails, are reported to the
-//! pump's inbox for the machine to judge. A socket a traversal adopts stops
+//! pump's inbox for the machine to judge, up to `MAX_REPORTS` of each for
+//! one socket, since that inbox has no bound of its own. A socket whose
+//! receives keep failing is read again only after a growing pause, and goes
+//! on sending meanwhile. A socket a traversal adopts stops
 //! being read and is handed over whole: a datagram the task read after the
 //! machine's decision is dropped, and the peer's handshake retransmits.
 
@@ -17,9 +20,11 @@ use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::machine::rendezvous::{BindStage, Input, SocketId};
 use super::pump::{Inbox, Msg};
+use crate::utils::recv_pause::RecvPause;
 
 /// How many datagrams the sockets may have waiting for the pump.
 pub(super) const DATAGRAM_BACKLOG: usize = 1024;
@@ -30,6 +35,11 @@ pub(super) type Datagram = (SocketId, SocketAddr, Vec<u8>);
 /// The largest datagram read whole; a longer one is cut, as STUN answers
 /// and punch packets never are.
 const DATAGRAM_MAX: usize = 2048;
+
+/// How many failed receives, and how many failed sends, one socket reports
+/// over its life. The machine loses nothing it needs past that: a STUN wait
+/// or a punch attempt that hears of no failure ends at its own deadline.
+const MAX_REPORTS: usize = 32;
 
 /// What hands a punched socket over, once the sends queued ahead of it
 /// have gone out.
@@ -154,7 +164,7 @@ pub(super) fn bind_on(
 
 /// Read `udp`'s datagrams onto `datagrams` and carry out what arrives on
 /// `outgoing`, in order, until it hands the socket over, `outgoing` closes
-/// or the task is aborted.
+/// or the task is aborted. While receives fail it pauses between them.
 async fn run(
     socket: SocketId,
     udp: UdpSocket,
@@ -163,15 +173,27 @@ async fn run(
     inbox: Inbox,
 ) {
     let mut buf = vec![0u8; DATAGRAM_MAX];
+    let mut pause = RecvPause::new();
+    // Set while the socket is left unread: when to read it again.
+    let mut paused: Option<Instant> = None;
+    let (mut recv_reports, mut send_reports) = (MAX_REPORTS, MAX_REPORTS);
     loop {
         tokio::select! {
-            received = udp.recv_from(&mut buf) => match received {
+            () = tokio::time::sleep_until(paused.unwrap_or_else(Instant::now)), if paused.is_some() => {
+                paused = None;
+            }
+            received = udp.recv_from(&mut buf), if paused.is_none() => match received {
                 Ok((len, src)) => {
+                    pause = RecvPause::new();
                     let _ = datagrams.try_send((socket, src, buf[..len].to_vec()));
                 }
                 Err(e) => {
-                    let error = format!("{e:?}");
-                    let _ = inbox.send(Msg::Input(Input::RecvError { socket, error }));
+                    paused = Some(pause.failed());
+                    if recv_reports > 0 {
+                        recv_reports -= 1;
+                        let error = format!("{e:?}");
+                        let _ = inbox.send(Msg::Input(Input::RecvError { socket, error }));
+                    }
                 }
             },
             command = outgoing.recv() => match command {
@@ -182,7 +204,10 @@ async fn run(
                     break;
                 }
                 Some(Command::Send(dst, bytes)) => {
-                    if let Err(e) = udp.send_to(&bytes, dst).await {
+                    if let Err(e) = udp.send_to(&bytes, dst).await
+                        && send_reports > 0
+                    {
+                        send_reports -= 1;
                         let _ = inbox.send(Msg::Input(Input::SendFailed {
                             socket,
                             dst,

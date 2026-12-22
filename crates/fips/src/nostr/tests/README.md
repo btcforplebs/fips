@@ -162,7 +162,11 @@ Tests of one file, each named `nostr::<file>::tests::...`:
   channel and its sends go out, on loopback; a send that fails (to the
   broadcast address, without `SO_BROADCAST`) is reported with its error;
   and a send queued before a hand-over goes out before the socket is handed
-  over.
+  over. A socket whose every receive fails (its receiving side shut down)
+  leaves few reports in an inbox nobody reads, and still sends and is still
+  handed over; thousands of failing sends leave few reports too; and a
+  socket whose receives failed for a while (port-unreachables on a connected
+  socket) receives again once the peer's port opens.
 - `relay.rs`, of `relay.rs`: the adapter against nostr-sdk's in-process
   relay. A round trip through a plain relay (a subscription delivers a
   peer's advert on the stream, a fetch by author finds it, a send naming a

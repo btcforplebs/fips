@@ -40,6 +40,11 @@ operating system: entropy, `getifaddrs`, logging or a socket.
   that refuses every candidate. Callers are LAN discovery (the read is in
   `../node/lifecycle/mod.rs`, which hands it to `../node/peering/lan.rs`),
   the Nostr traversal code and the IPv6 adapter's DNS responder.
+- `recv_pause.rs`: `RecvPause`, how long a UDP receive loop leaves its
+  socket unread after a receive fails: 10 ms, doubling to 250 ms while the
+  failures follow straight on, so a socket the system has closed is not read
+  in a busy loop. The rendezvous sockets (`../nostr/sockets.rs`) and the DNS
+  responder (`../ipv6tun/dns.rs`) use it. Crate-private.
 - `sockbind.rs`: `bind`, the one place the FIPS Unix socket access
   policy lives, and `cleanup`, which removes a socket file at teardown.
   `bind` creates a missing parent at 0750, removes a stale socket file
@@ -63,7 +68,8 @@ operating system: entropy, `getifaddrs`, logging or a socket.
   socket inode is never world-accessible, and `make_parent`, which
   creates a socket directory and its ancestors at 0750. Only `sockbind`
   calls `bind`; `make_parent` has no caller outside this file's tests.
-- `tests/`: unit tests for `accept.rs`, `onlink.rs`, `sockbind.rs` and
+- `tests/`: unit tests for `accept.rs`, `onlink.rs`,
+  `recv_pause.rs`, `sockbind.rs` and
   `sockpeer.rs`; its README describes each.
 
 ## Rules for this level

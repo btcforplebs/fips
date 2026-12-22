@@ -12,6 +12,7 @@
 
 use crate::dnsmsg::{self, AA, Outcome, Query, Rcode, Screen, TYPE_AAAA};
 use crate::hosts::{HostMap, HostMapReloader};
+use crate::utils::recv_pause::RecvPause;
 use fips_core::identity::IPV6_ADDRESS_PREFIX;
 use fips_core::identity::{NodeAddr, PeerIdentity};
 use fips_core::utils::onlink::OnLinkPrefixes;
@@ -560,7 +561,7 @@ pub async fn run_dns_responder(
 /// each query, so aliases follow the node's peer list when it is replaced
 /// at runtime. The hosts file stays merged over the new base and still wins.
 /// Queries from the mesh, as [`mesh_query`] judges them against `mesh`, are
-/// dropped unanswered.
+/// dropped unanswered. While receives fail it pauses between them.
 pub(crate) async fn run_responder(
     socket: tokio::net::UdpSocket,
     identity_tx: impl IdentitySink,
@@ -576,14 +577,17 @@ pub(crate) async fn run_responder(
         strict_pin: cfg!(target_os = "linux"),
     };
 
+    let mut pause = RecvPause::new();
     loop {
         let (len, src, arrival) = match recv_with_pktinfo(&socket, &mut buf).await {
             Ok(result) => result,
             Err(e) => {
                 debug!(error = %e, "DNS socket recv error");
+                tokio::time::sleep_until(pause.failed()).await;
                 continue;
             }
         };
+        pause = RecvPause::new();
 
         let (outcome, path) = match answering.receive(&buf[..len], src, arrival) {
             Received::Mesh => {
@@ -2737,6 +2741,106 @@ mod screening_tests {
         assert_eq!(word(&formerr, 4), 0, "QDCOUNT");
         let last = next_reply(&client, "the second control's reply").await;
         assert_eq!(word(&last, 0), 0x7003, "the second control follows");
+        handle.abort();
+    }
+
+    /// The line the responder logs for each receive that fails.
+    #[cfg(unix)]
+    const RECV_FAILED: &str = "DNS socket recv error";
+
+    /// A responder whose socket fails every receive does not read it in a
+    /// tight loop. The responder has a thread and runtime of its own, since
+    /// one that never pauses never yields either.
+    #[cfg(unix)]
+    #[test]
+    fn a_responder_whose_receives_always_fail_does_not_spin() {
+        const A_WHILE: Duration = Duration::from_millis(500);
+        // Six pauses take 560 ms, and a slow machine makes fewer.
+        const MOST_READS: usize = 8;
+
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let (logs, _capturing) = crate::testutil::capture_logs_scoped();
+            log_tx.send(logs).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let reloader = HostMapReloader::new(
+                    HostMap::new(),
+                    std::path::PathBuf::from("/nonexistent/hosts"),
+                );
+                let (identity_tx, _identity_rx) = tokio::sync::mpsc::channel(16);
+                let socket = crate::testutil::dead_udp_socket();
+                tokio::select! {
+                    () = run_dns_responder(socket, identity_tx, TTL, reloader, None) => {}
+                    _ = stopped => {}
+                }
+            });
+        });
+        let logs = log_rx.recv().unwrap();
+        std::thread::sleep(A_WHILE);
+        let reads = logs.lines_with(RECV_FAILED).len();
+        assert!(reads > 0, "the receives did not fail");
+        assert!(
+            reads <= MOST_READS,
+            "{reads} failed reads of a dead socket in {A_WHILE:?}"
+        );
+        stop.send(()).unwrap();
+        responder.join().unwrap();
+    }
+
+    /// A responder whose receives failed for a while answers the next query:
+    /// a port-unreachable fails a receive on a connected socket for each
+    /// datagram sent to the closed port, and the client then opens that port.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_responder_answers_again_after_its_receives_failed() {
+        const FAILURES: usize = 10;
+
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        server.connect(client_addr).unwrap();
+        let same_socket = server.try_clone().unwrap();
+
+        let (logs, _capturing) = crate::testutil::capture_logs_scoped();
+        let reloader = HostMapReloader::new(
+            HostMap::new(),
+            std::path::PathBuf::from("/nonexistent/hosts"),
+        );
+        let (identity_tx, _identity_rx) = tokio::sync::mpsc::channel(16);
+        let server = UdpSocket::from_std(server).unwrap();
+        let handle = tokio::spawn(run_dns_responder(server, identity_tx, TTL, reloader, None));
+
+        let fail_a_while = async {
+            while logs.lines_with(RECV_FAILED).len() < FAILURES {
+                // The send itself may take the error the one before it drew.
+                let _ = same_socket.send(b"nobody");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), fail_a_while)
+            .await
+            .expect("the receives did not fail often enough");
+
+        // macOS sends to no address on a connected socket, the peer's
+        // included, so the reply needs it unconnected. Linux does, and would
+        // give up the socket's port here.
+        #[cfg(not(target_os = "linux"))]
+        crate::testutil::disconnect_udp(&same_socket);
+        let client = UdpSocket::bind(client_addr).await.unwrap();
+        client
+            .send_to(&aaaa_query(0x8001, "unknown.fips"), server_addr)
+            .await
+            .unwrap();
+        let reply = next_reply(&client, "an answer after the failures").await;
+        assert_eq!(word(&reply, 0), 0x8001, "the query is answered");
         handle.abort();
     }
 }
