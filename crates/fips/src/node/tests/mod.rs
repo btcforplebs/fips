@@ -108,6 +108,7 @@ mod short_plaintext;
 mod silent_backoff;
 mod silent_replay;
 mod spanning_tree;
+mod stale_route;
 mod startup_sweep_clock;
 #[cfg(unix)]
 mod status;
