@@ -1651,3 +1651,45 @@ fn test_relaxed_child_path_is_never_a_root_or_parent() {
         None
     );
 }
+
+#[test]
+fn test_smallest_leaf_drops_a_silent_parent_for_another() {
+    // The leaf has the smallest address of all, so losing its parent must
+    // send it to the other peer rather than make it a root.
+    let mut t = make_tree_state(0, &[0]);
+    t.set_self_is_leaf(true);
+    add_peer(&mut t, 5, &[5, 2]);
+    add_peer(&mut t, 6, &[6, 2]);
+    assert!(tick(&mut t, &[], 1_000));
+    let first = parent_of(&t);
+    assert!(abandon(&mut t, &[], 16_000), "silent parent kept");
+    assert_ne!(parent_of(&t), first);
+    assert!(!t.is_root());
+    assert_eq!(t.root(), &make_node_addr(2));
+    assert_eq!(t.my_coords().node_addrs().next(), Some(&make_node_addr(0)));
+}
+
+#[test]
+fn test_smallest_leaf_never_promotes_itself_over_time() {
+    let mut t = make_tree_state(0, &[0]);
+    t.set_self_is_leaf(true);
+    add_peer(&mut t, 5, &[5, 2]);
+    assert!(tick(&mut t, &[], 1_000));
+    for n in 2..40 {
+        tick(&mut t, &[], n * 30_000);
+        abandon(&mut t, &[], n * 30_000 + 1);
+        assert!(!t.is_root());
+    }
+}
+
+#[test]
+fn test_relaxed_path_does_not_hide_the_real_root() {
+    // Peer 0's path runs through a larger node, so its root, 1, must not be
+    // taken as the smallest on offer: nobody could be picked on it and peer
+    // 3's real root would be missed.
+    let mut t = make_tree_state(7, &[7]);
+    add_peer(&mut t, 0, &[0, 6, 1]);
+    add_peer(&mut t, 3, &[3, 2]);
+    assert!(tick(&mut t, &[], 1_000));
+    assert_eq!(parent_of(&t), make_node_addr(3));
+}

@@ -205,17 +205,37 @@ async fn test_leaf_is_reachable_across_the_mesh() {
 
 #[tokio::test]
 async fn test_leaf_does_not_forward_lookups_for_others() {
-    // Topology: node0 — leaf(2) — node1. node0 looks up node1; the only path
-    // runs through the leaf, which must not carry it.
+    // Topology: node0 — leaf(2) — node1. node0 hands the leaf a request for
+    // node1, which the leaf must not carry. The request goes straight to the
+    // leaf's handler: node0 would never send one, because the leaf's filter
+    // claims only the leaf.
     let edges = vec![(0, 2), (2, 1)];
     let mut nodes = ordered_nodes(3, 2, &edges).await;
 
+    let node0_addr = *nodes[0].node.node_addr();
     let node1_addr = *nodes[1].node.node_addr();
-    let node1_pubkey = nodes[1].node.identity().pubkey_full();
-    nodes[0].node.register_identity(node1_addr, node1_pubkey);
-    nodes[0].node.initiate_lookup(&node1_addr, 8).await;
+    let request_id = 0x1eaf;
+    let payload = super::discovery::lookup_request_payload(request_id, &node1_addr);
+    let received = nodes[2].node.metrics().lookup.req_received.get();
+    nodes[2]
+        .node
+        .handle_lookup_request(&node0_addr, &payload)
+        .await;
     pump(&mut nodes, 5).await;
 
+    assert_eq!(
+        nodes[2].node.metrics().lookup.req_received.get(),
+        received + 1,
+        "precondition: the leaf received the request"
+    );
+    assert!(
+        nodes[2]
+            .node
+            .lookup
+            .recent_requests
+            .contains_key(&request_id),
+        "precondition: the leaf took it as a fresh request"
+    );
     assert_eq!(
         nodes[2].node.metrics().lookup.req_forwarded.get(),
         0,
