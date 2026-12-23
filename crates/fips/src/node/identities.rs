@@ -11,7 +11,8 @@
 //! because a session that has proven its peer's key answers for the cache
 //! (`Node::lookup_by_fips_prefix`). The adapter's copy is therefore never
 //! narrower than what the node can resolve, apart from the one channel hop a
-//! new key takes to reach it.
+//! new key takes to reach it. For a packet from an embedder's TUN the node
+//! closes that gap itself ([`IdentityCache::fed_key`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -100,6 +101,14 @@ impl IdentityCache {
         let entry = self.entries.get_mut(prefix)?;
         entry.2 = now;
         Some((entry.0, entry.1))
+    }
+
+    /// The key cached under `prefix`, if the adapter is fed: one it has been
+    /// told of, though the message may still be on the link.
+    pub(crate) fn fed_key(&self, prefix: &NodePrefix) -> Option<PeerKey> {
+        self.feed.as_ref()?;
+        let entry = self.entries.get(prefix)?;
+        Some(PeerKey::from_xonly(&entry.1.x_only_public_key().0))
     }
 
     /// Whether an entry is stored under `prefix`.

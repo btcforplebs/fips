@@ -944,6 +944,71 @@ async fn a_packet_to_a_name_the_responder_just_resolved_is_held_even_when_it_ove
     node.stop().await.unwrap();
 }
 
+/// Register a new key and send one packet to it at once: it must be held
+/// behind discovery, though the adapter's copy did not hold the key yet.
+async fn assert_first_packet_is_held(node: &mut Node, rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
+    let peer = Identity::generate();
+    let prefix = peer.node_addr().prefix();
+    let held = node.pending_tun_total_packets();
+    node.register_identity(*peer.node_addr(), peer.pubkey_full());
+    assert!(
+        node.supervisor.ipv6tun.mesh().key(&prefix).is_none(),
+        "precondition: the key is still on its way to the adapter"
+    );
+    node.handle_tun_outbound(host_packet(node, peer.address(), 80))
+        .await;
+    let answers = super::discovery::drain_tun(rx);
+    assert!(
+        answers.is_empty(),
+        "the packet must not be answered: {answers:?}"
+    );
+    assert_eq!(node.pending_tun_total_packets(), held + 1, "held");
+}
+
+#[tokio::test]
+async fn a_packet_to_a_key_just_cached_is_held_though_the_link_task_is_late() {
+    // The node caches a key and tells the adapter over the link, whose task
+    // applies it 50 ms late. A packet sent in between is for a key the node
+    // holds, so it must not be told no route.
+    let (mut node, rx) = fed_node(identity_config(100));
+    node.supervisor
+        .ipv6tun
+        .run_link_late(Duration::from_millis(50));
+
+    // The control: a key the node does not hold is told no route at once.
+    let stranger = Identity::generate();
+    let packet = host_packet(&node, stranger.address(), 80);
+    node.handle_tun_outbound(packet.clone()).await;
+    assert_eq!(super::discovery::drain_tun(&rx).len(), 1, "no route");
+
+    for _ in 0..4 {
+        assert_first_packet_is_held(&mut node, &rx).await;
+    }
+
+    // The late task ends on the same keys, and still knows no stranger.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.supervisor.ipv6tun.mesh().keys().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the late task never caught up");
+    assert_eq!(adapter_keys(&mut node), cached_keys(&node));
+    node.handle_tun_outbound(packet).await;
+    assert_eq!(super::discovery::drain_tun(&rx).len(), 1, "still no route");
+}
+
+#[tokio::test]
+async fn a_packet_to_a_key_just_cached_is_held_though_the_link_task_has_stopped() {
+    // With nobody left to apply the key, nothing may wait for it either.
+    let (mut node, rx) = fed_node(identity_config(100));
+    node.supervisor.ipv6tun.run_link();
+    node.supervisor.ipv6tun.stop_link_task().await;
+    for _ in 0..4 {
+        assert_first_packet_is_held(&mut node, &rx).await;
+    }
+}
+
 #[tokio::test]
 async fn a_datagram_from_the_system_tun_reader_to_a_name_just_resolved_is_held_even_when_it_overtakes_the_report()
  {
@@ -962,7 +1027,7 @@ async fn a_datagram_from_the_system_tun_reader_to_a_name_just_resolved_is_held_e
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&host_packet(&node, peer.address(), 80))
+        .outbound(&host_packet(&node, peer.address(), 80), |_| None)
         .expect("the adapter names the key the responder recorded");
     let datagrams = node.supervisor.ipv6tun.datagram_sender().expect("attached");
     datagrams.send(datagram).await.unwrap();
@@ -1014,13 +1079,17 @@ async fn a_send_to_a_cached_key_initiates_with_the_parity_the_cache_holds() {
 
 #[tokio::test]
 async fn a_packet_sent_once_the_adapter_has_applied_a_new_key_is_forwarded() {
-    // Until the adapter applies the key the node pushed, it answers no
-    // route itself: the one channel hop a new key takes to reach it.
+    // The adapter's copy on its own, with no cache to ask: until it applies
+    // the key the node pushed, it answers no route itself. That is the one
+    // channel hop a new key takes to reach it.
     let (mut node, rx) = fed_node(identity_config(100));
     let dest = Identity::generate();
     let packet = host_packet(&node, dest.address(), 80);
     assert!(
-        node.supervisor.ipv6tun.outbound(&packet).is_none(),
+        node.supervisor
+            .ipv6tun
+            .outbound(&packet, |_| None)
+            .is_none(),
         "unknown to the adapter: answered there"
     );
     assert_eq!(super::discovery::drain_tun(&rx).len(), 1);
@@ -1078,7 +1147,7 @@ async fn a_lower_limit_the_adapter_has_not_applied_is_enforced_by_the_node_at_th
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&packet)
+        .outbound(&packet, |_| None)
         .expect("the adapter lets it through");
     node.handle_datagram(datagram).await;
     assert_eq!(
@@ -1113,13 +1182,23 @@ async fn a_lower_limit_the_adapter_has_not_applied_answers_an_unknown_destinatio
     let stranger = Identity::generate();
     let packet = host_packet(&node, stranger.address(), usize::from(live) + 1);
 
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(
+        node.supervisor
+            .ipv6tun
+            .outbound(&packet, |_| None)
+            .is_none()
+    );
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 1, "Destination Unreachable");
 
     node.publish_mtu();
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(
+        node.supervisor
+            .ipv6tun
+            .outbound(&packet, |_| None)
+            .is_none()
+    );
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 2, "Packet Too Big once the adapter has it");
@@ -1147,7 +1226,7 @@ async fn a_higher_limit_the_adapter_has_not_applied_is_used_for_a_destination_it
     let datagram = node
         .supervisor
         .ipv6tun
-        .outbound(&packet)
+        .outbound(&packet, |_| None)
         .expect("sent to the node");
     node.handle_datagram(datagram).await;
     assert!(super::discovery::drain_tun(&rx).is_empty(), "not refused");
@@ -1170,7 +1249,12 @@ async fn a_higher_limit_the_adapter_has_not_applied_answers_an_unknown_destinati
     let stranger = Identity::generate();
     let packet = host_packet(&node, stranger.address(), usize::from(stale) + 1);
 
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(
+        node.supervisor
+            .ipv6tun
+            .outbound(&packet, |_| None)
+            .is_none()
+    );
     let replies = super::discovery::drain_tun(&rx);
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0][40], 2, "Packet Too Big");
@@ -1180,7 +1264,12 @@ async fn a_higher_limit_the_adapter_has_not_applied_answers_an_unknown_destinati
     );
 
     node.publish_mtu();
-    assert!(node.supervisor.ipv6tun.outbound(&packet).is_none());
+    assert!(
+        node.supervisor
+            .ipv6tun
+            .outbound(&packet, |_| None)
+            .is_none()
+    );
     assert_eq!(
         super::discovery::drain_tun(&rx)[0][40],
         1,

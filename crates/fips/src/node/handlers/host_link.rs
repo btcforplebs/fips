@@ -408,8 +408,6 @@ impl Node {
             });
         }
         self.publish_mtu();
-        if let Some(datagram) = self.supervisor.ipv6tun.outbound(&ipv6_packet) {
-            self.handle_datagram(datagram).await;
-        }
+        self.handle_app(&ipv6_packet).await;
     }
 }

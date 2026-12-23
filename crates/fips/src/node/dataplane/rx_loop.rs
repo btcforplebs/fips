@@ -1037,9 +1037,16 @@ impl Node {
 
 impl Node {
     /// Run the IPv6 adapter's host half for one packet an embedder that
-    /// owns the TUN sent, and handle the datagram it produces.
-    async fn handle_app(&mut self, packet: &[u8]) {
-        if let Some(datagram) = self.supervisor.ipv6tun.outbound(packet) {
+    /// owns the TUN sent, and handle the datagram it produces. A key this
+    /// node has cached counts as known to the adapter, though the message
+    /// that tells it may still be on the link.
+    pub(in crate::node) async fn handle_app(&mut self, packet: &[u8]) {
+        let cache = &self.identity_cache;
+        let sent = self
+            .supervisor
+            .ipv6tun
+            .outbound(packet, |prefix| cache.fed_key(prefix));
+        if let Some(datagram) = sent {
             self.handle_datagram(datagram).await;
         }
     }

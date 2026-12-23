@@ -27,7 +27,7 @@ use super::inbound::rebuild;
 use super::link::{
     Attach, Datagram, Deliver, Feeds, FromMesh, IPV6_PORT, Learned, MeshLink, PeerKey, Refusal,
 };
-use super::outbound::{Host, Owed, answer, outbound};
+use super::outbound::{Host, Owed, answer, destination, outbound};
 use super::status::{Responder, Shown, StatusSource, serve};
 use super::tun::{
     HostPath, MssCeiling, TunDevice, TunError, TunOutboundRx, TunOutboundTx, TunState, TunTx,
@@ -35,7 +35,7 @@ use super::tun::{
     shutdown_tun_interface, unreachable_limiter,
 };
 use crate::hosts::{DEFAULT_HOSTS_PATH, HostMap, HostMapReloader};
-use fips_core::identity::{IdentityError, Ipv6Address};
+use fips_core::identity::{IdentityError, Ipv6Address, NodePrefix};
 
 /// What the DNS mesh filter judges by when the mesh interface's index is
 /// unknown, as the start-up warning names it.
@@ -355,9 +355,28 @@ impl Handles {
 
     /// Run the host half for one packet an embedder that owns the TUN sent:
     /// answer it here, or return the datagram for the node.
-    pub(crate) fn outbound(&mut self, packet: &[u8]) -> Option<Datagram> {
+    ///
+    /// `cached` is the node's own identity cache. Once the link task runs, a
+    /// key the node has just cached may still be on its way to our copy, so a
+    /// packet our copy cannot place is checked against the cache before the
+    /// host is told anything. That waits on nothing, and a packet our copy
+    /// does place never asks.
+    pub(crate) fn outbound(
+        &mut self,
+        packet: &[u8],
+        cached: impl FnOnce(&NodePrefix) -> Option<PeerKey>,
+    ) -> Option<Datagram> {
         self.catch_up();
-        match outbound(packet, &self.mesh, self.our_addr) {
+        let mut verdict = outbound(packet, &self.mesh, self.our_addr);
+        if matches!(verdict, Host::Unreachable(_) | Host::TooBig(_))
+            && let Some(peer) = cached(&destination(packet))
+        {
+            // The message the link carries, applied early. The task applies
+            // it again when it gets there, which changes nothing.
+            self.mesh.apply(FromMesh::KnownKey { peer });
+            verdict = outbound(packet, &self.mesh, self.our_addr);
+        }
+        match verdict {
             Host::Mesh(datagram) => return Some(datagram),
             Host::Unreachable(response) => self.reply(response),
             Host::TooBig(mtu) => {
@@ -503,6 +522,29 @@ impl Handles {
         if let Some(link) = self.link.take() {
             self.link_task = Some(tokio::spawn(run_link(link, self.mesh.clone())));
         }
+    }
+
+    /// [`Self::run_link`] with a task that waits `delay` before it applies
+    /// each message, for tests of what happens before it gets there.
+    #[cfg(test)]
+    pub(crate) fn run_link_late(&mut self, delay: std::time::Duration) {
+        self.catch_up();
+        let mut link = self.link.take().expect("attached, with no link task yet");
+        let state = self.mesh.clone();
+        self.link_task = Some(tokio::spawn(async move {
+            while let Some(message) = link.from_mesh.recv().await {
+                tokio::time::sleep(delay).await;
+                state.apply(message);
+            }
+        }));
+    }
+
+    /// End the link task where it stands, for tests of a task that stopped.
+    #[cfg(test)]
+    pub(crate) async fn stop_link_task(&mut self) {
+        let task = self.link_task.take().expect("the link task runs");
+        task.abort();
+        let _ = task.await;
     }
 
     /// Wait for the node's messages to stop, once the node has dropped its

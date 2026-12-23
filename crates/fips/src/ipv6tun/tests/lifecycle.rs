@@ -320,7 +320,7 @@ fn repeated_packet_too_big_on_the_app_owned_path_is_answered_for_the_burst_and_n
     handles.install_sender(tun_tx);
     let over = bare(us, any_key().address().to_ipv6(), 1400);
     for _ in 0..=PACKET_TOO_BIG_BURST {
-        assert!(handles.outbound(&over).is_none());
+        assert!(handles.outbound(&over, |_| None).is_none());
     }
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
     assert_eq!(
@@ -366,7 +366,7 @@ fn a_flood_of_undeliverable_packets_on_the_app_owned_path_draws_the_burst_and_at
     let (mut handles, rx, made) = queued(us);
     let sent = bare(us, any_key().address().to_ipv6(), 80);
     for _ in 0..100 {
-        assert!(handles.outbound(&sent).is_none());
+        assert!(handles.outbound(&sent, |_| None).is_none());
     }
     let ceiling = unreachable_ceiling(made.elapsed());
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
@@ -422,7 +422,7 @@ fn the_tun_reader_and_the_handles_draw_on_one_destination_unreachable_bucket() {
         }
     }
     let sent = bare(us, any_key().address().to_ipv6(), 80);
-    assert!(handles.outbound(&sent).is_none());
+    assert!(handles.outbound(&sent, |_| None).is_none());
     assert_eq!(
         rx.try_iter().count(),
         0,
@@ -444,7 +444,7 @@ fn a_flood_from_a_foreign_source_on_the_app_owned_path_draws_the_burst_and_no_mo
         80,
     );
     for _ in 0..100 {
-        assert!(handles.outbound(&sent).is_none(), "not forwarded");
+        assert!(handles.outbound(&sent, |_| None).is_none(), "not forwarded");
     }
     let ceiling = unreachable_ceiling(made.elapsed());
     let answers: Vec<Vec<u8>> = rx.try_iter().collect();
@@ -475,8 +475,12 @@ fn back_to_back_oversized_packets_from_one_source_on_the_app_owned_path_each_dra
         let mut handles = Handles::new(us, Settings::with_tun(true));
         let (tun_tx, rx) = crate::ipv6tun::tun::TunTx::bounded(8);
         handles.install_sender(tun_tx);
-        assert!(handles.outbound(&bare(us, first, 1400)).is_none());
-        assert!(handles.outbound(&bare(us, second, 1400)).is_none());
+        assert!(handles.outbound(&bare(us, first, 1400), |_| None).is_none());
+        assert!(
+            handles
+                .outbound(&bare(us, second, 1400), |_| None)
+                .is_none()
+        );
         let answers: Vec<Vec<u8>> = rx.try_iter().collect();
         assert!(answers.iter().all(|a| a[40] == 2), "{what}: ICMPv6 type 2");
         counts.push((what, answers.len()));
