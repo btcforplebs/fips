@@ -360,7 +360,8 @@ impl Handles {
     /// key the node has just cached may still be on its way to our copy, so a
     /// packet our copy cannot place is checked against the cache before the
     /// host is told anything. That waits on nothing, and a packet our copy
-    /// does place never asks.
+    /// does place never asks. One with the wrong source address asks each
+    /// time, whatever its destination, and is still refused.
     pub(crate) fn outbound(
         &mut self,
         packet: &[u8],
