@@ -106,7 +106,7 @@ pub(crate) enum Admit {
 /// The node prefix a packet's destination address names, its bytes 1 to 15.
 /// The caller has checked the packet holds a whole IPv6 header; byte 0 of the
 /// address is not read, so a destination outside `fd00::/8` names one too.
-fn destination(packet: &[u8]) -> NodePrefix {
+pub(crate) fn destination(packet: &[u8]) -> NodePrefix {
     let mut octets = [0u8; 16];
     octets.copy_from_slice(&packet[24..40]);
     NodePrefix::from_octets(&octets)
