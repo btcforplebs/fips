@@ -1009,6 +1009,123 @@ async fn a_packet_to_a_key_just_cached_is_held_though_the_link_task_has_stopped(
     }
 }
 
+/// Wait for the link task to apply everything queued so far: register a key
+/// nothing is sent to, and wait for the adapter's copy to hold it.
+async fn link_caught_up(node: &mut Node) -> Identity {
+    let marker = Identity::generate();
+    let prefix = marker.node_addr().prefix();
+    node.register_identity(*marker.node_addr(), marker.pubkey_full());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.supervisor.ipv6tun.mesh().key(&prefix).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the link task never caught up");
+    marker
+}
+
+#[tokio::test]
+async fn a_key_the_node_dropped_does_not_come_back_through_the_cache_check() {
+    // The packet applies the key early; then the node drops it. Neither the
+    // late link messages nor another packet may bring it back.
+    let (mut node, rx) = fed_node(identity_config(1));
+    node.supervisor
+        .ipv6tun
+        .run_link_late(Duration::from_millis(20));
+    let gone = Identity::generate();
+    let prefix = gone.node_addr().prefix();
+    let packet = host_packet(&node, gone.address(), 80);
+    node.register_identity(*gone.node_addr(), gone.pubkey_full());
+    node.handle_tun_outbound(packet.clone()).await;
+    assert!(super::discovery::drain_tun(&rx).is_empty(), "held");
+    assert!(node.supervisor.ipv6tun.mesh().key(&prefix).is_some());
+
+    // The cache holds one key, so the next one pushes `gone` out.
+    let other = Identity::generate();
+    node.register_identity(*other.node_addr(), other.pubkey_full());
+    assert!(!node.has_cached_identity(gone.node_addr()), "precondition");
+    node.sweep_identities();
+    link_caught_up(&mut node).await;
+
+    for _ in 0..3 {
+        assert!(
+            node.supervisor.ipv6tun.mesh().key(&prefix).is_none(),
+            "the adapter forgot it"
+        );
+        node.handle_tun_outbound(packet.clone()).await;
+        assert_eq!(super::discovery::drain_tun(&rx).len(), 1, "no route");
+        assert!(!node.has_cached_identity(gone.node_addr()));
+    }
+}
+
+#[tokio::test]
+async fn a_key_applied_early_is_unchanged_when_the_link_task_applies_it_again() {
+    let (mut node, rx) = fed_node(identity_config(100));
+    node.supervisor
+        .ipv6tun
+        .run_link_late(Duration::from_millis(20));
+    let peer = Identity::generate();
+    let key = PeerKey::from_xonly(&peer.pubkey());
+    let prefix = peer.node_addr().prefix();
+    let packet = host_packet(&node, peer.address(), 80);
+    node.register_identity(*peer.node_addr(), peer.pubkey_full());
+    node.handle_tun_outbound(packet.clone()).await;
+    assert_eq!(node.supervisor.ipv6tun.mesh().keys(), vec![key], "early");
+
+    // The marker is queued behind the key, so once it lands the key has
+    // been applied a second time.
+    let marker = PeerKey::from_xonly(&link_caught_up(&mut node).await.pubkey());
+    let mesh = node.supervisor.ipv6tun.mesh();
+    let keys = mesh.keys();
+    assert_eq!(keys.len(), 2, "each key once: {keys:?}");
+    assert!(keys.contains(&key) && keys.contains(&marker));
+    assert_eq!(mesh.key(&prefix), Some(key));
+    assert_eq!(&mesh.address(&key), peer.address());
+    node.handle_tun_outbound(packet).await;
+    assert!(super::discovery::drain_tun(&rx).is_empty(), "still held");
+    assert_eq!(node.pending_tun_total_packets(), 2);
+}
+
+#[tokio::test]
+async fn packets_to_unknown_destinations_cost_one_cache_check_each_and_store_nothing() {
+    const PACKETS: usize = 200;
+    let (mut node, rx) = fed_node(identity_config(100));
+    // The subject is the check, not the limit on answers.
+    node.supervisor
+        .ipv6tun
+        .budget_unreachable(2 * PACKETS as u32, 1.0);
+    let known = Identity::generate();
+    node.register_identity(*known.node_addr(), known.pubkey_full());
+    let keys = adapter_keys(&mut node);
+    node.supervisor.ipv6tun.run_link();
+
+    for n in 1..=PACKETS {
+        let packet = host_packet(&node, Identity::generate().address(), 80);
+        node.handle_tun_outbound(packet.clone()).await;
+        assert_eq!(super::discovery::drain_tun(&rx).len(), 1, "packet {n}");
+        let mut checks = 0;
+        let sent = node.supervisor.ipv6tun.outbound(&packet, |_| {
+            checks += 1;
+            None
+        });
+        assert!(sent.is_none());
+        assert_eq!(checks, 1, "packet {n}");
+        assert_eq!(super::discovery::drain_tun(&rx).len(), 1, "packet {n}");
+    }
+    assert_eq!(adapter_keys(&mut node), keys, "the adapter stored nothing");
+    assert_eq!(node.identity_cache.len(), 1, "nor did the cache");
+    assert_eq!(node.pending_tun_total_packets(), 0, "nothing is held");
+
+    // A destination the adapter knows never asks the cache.
+    let packet = host_packet(&node, known.address(), 80);
+    let sent = node
+        .supervisor
+        .ipv6tun
+        .outbound(&packet, |_| panic!("asked the cache for a known key"));
+    assert!(sent.is_some());
+}
+
 #[tokio::test]
 async fn a_datagram_from_the_system_tun_reader_to_a_name_just_resolved_is_held_even_when_it_overtakes_the_report()
  {
